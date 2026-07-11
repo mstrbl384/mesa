@@ -1283,6 +1283,87 @@ fn test_iadd64() {
 }
 
 #[test]
+fn test_imul_general_32x32() {
+    // No prior test exercised SSABuilder::imul()'s general
+    // (non-16-bit-constant) 3-XMAD path directly; VP9 (this lowering's
+    // main real-world benchmark) mostly hits the 16-bit-constant 2-XMAD
+    // path instead (DCT coefficients, strides), so it doesn't cover
+    // this. Test vectors include operands with a nonzero high 16 bits
+    // on both sides, specifically to exercise every cross-term.
+    let run = RunSingleton::get();
+
+    let cases: &[(u32, u32)] = &[
+        (3, 5),
+        (0x00020003, 5),
+        (0x00010001, 0x00010001),
+        (0xFFFFFFFF, 2),
+        (0x12345678, 0x9ABCDEF0),
+        (0xFFFFFFFF, 0xFFFFFFFF),
+    ];
+
+    for &(xv, yv) in cases {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let x = b.ld_test_data(0, MemType::B32)[0];
+        let y = b.ld_test_data(4, MemType::B32)[0];
+        let dst = b.imul(x.into(), y.into());
+        b.st_test_data(8, MemType::B32, dst.into());
+
+        let bin = b.compile();
+
+        let mut data = vec![[xv, yv, 0]];
+        run.run.run(&bin, &mut data).unwrap();
+
+        let expect = xv.wrapping_mul(yv);
+        assert_eq!(
+            data[0][2], expect,
+            "x={:#010x} y={:#010x}: got {:#010x}, expected {:#010x}",
+            xv, yv, data[0][2], expect
+        );
+    }
+}
+
+#[test]
+fn test_imul_2x32_64_signed() {
+    // Directly exercises SSABuilder::imul_2x32_64's signed high-32-bit
+    // correction on real SM50 hardware, including the case where both
+    // operands are negative (two separate wrapping subtractions could
+    // in principle lose a borrow there; verified they don't).
+    let run = RunSingleton::get();
+
+    let cases: &[(i32, i32)] = &[
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (i32::MIN, i32::MIN),
+        (i32::MIN, -1),
+        (-12345, -6789),
+        (12345, -6789),
+    ];
+
+    for &(xv, yv) in cases {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let x = b.ld_test_data(0, MemType::B32)[0];
+        let y = b.ld_test_data(4, MemType::B32)[0];
+        let dst = b.imul_2x32_64(x.into(), y.into(), true);
+        b.st_test_data(8, MemType::B32, dst[0].into());
+        b.st_test_data(12, MemType::B32, dst[1].into());
+
+        let bin = b.compile();
+
+        let mut data = vec![[xv as u32, yv as u32, 0, 0]];
+        run.run.run(&bin, &mut data).unwrap();
+
+        let expect = (i64::from(xv)).wrapping_mul(i64::from(yv)) as u64;
+        let got = u64::from(data[0][2]) | (u64::from(data[0][3]) << 32);
+        assert_eq!(
+            got, expect,
+            "x={} y={}: got {:#018x}, expected {:#018x}",
+            xv, yv, got, expect
+        );
+    }
+}
+
+#[test]
 fn test_op_dsetp() {
     let set_ops = [PredSetOp::And, PredSetOp::Or, PredSetOp::Xor];
     let cmp_ops = [

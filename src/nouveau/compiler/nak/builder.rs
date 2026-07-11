@@ -470,12 +470,71 @@ pub trait SSABuilder: Builder {
                 srcs: [x, y, 0.into()],
                 signed: false,
             });
-        } else {
-            self.push_op(OpIMul {
+        } else if let Some((var, c)) = {
+            let imm16 = |s: &Src| {
+                s.as_u32(SrcType::ALU).filter(|v| *v <= 0xffff)
+            };
+            if let Some(c) = imm16(&y) {
+                Some((x.clone(), c))
+            } else if let Some(c) = imm16(&x) {
+                Some((y.clone(), c))
+            } else {
+                None
+            }
+        } {
+            // Multiply by a 16-bit constant: two XMADs suffice
+            //   d = ((a.hi16 * c) << 16) + a.lo16 * c
+            let lo16 = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: lo16.into(),
+                srcs: [var.clone(), c.into(), 0.into()],
+                a_hi: false, b_hi: false, psl: false, mrg: false,
+                cbcc: false, signed: [false; 2],
+            });
+            self.push_op(OpXmad {
                 dst: dst.into(),
-                srcs: [x, y],
+                srcs: [var, c.into(), lo16.into()],
+                a_hi: true, b_hi: false, psl: true, mrg: false,
+                cbcc: false, signed: [false; 2],
+            });
+        } else {
+            // Maxwell/Pascal: the legacy IMUL opcode is microcoded and
+            // slow. Build the low 32 bits from three full-rate XMADs,
+            // the same way ptxas does:
+            //   lo = a.lo16 * b.lo16
+            //   t  = {(a.lo16 * b.hi16).lo16, 0}            (MRG)
+            //   d  = ((a.hi16 * t.hi16) << 16) + lo + carry (PSL.CBCC)
+            let lo = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: lo.into(),
+                srcs: [x.clone(), y.clone(), 0.into()],
+                a_hi: false,
+                b_hi: false,
+                psl: false,
+                mrg: false,
+                cbcc: false,
                 signed: [false; 2],
-                high: false,
+            });
+            let t = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: t.into(),
+                srcs: [x.clone(), y, 0.into()],
+                a_hi: false,
+                b_hi: true,
+                psl: false,
+                mrg: true,
+                cbcc: false,
+                signed: [false; 2],
+            });
+            self.push_op(OpXmad {
+                dst: dst.into(),
+                srcs: [x, t.into(), lo.into()],
+                a_hi: true,
+                b_hi: true,
+                psl: true,
+                mrg: false,
+                cbcc: true,
+                signed: [false; 2],
             });
         }
         dst
@@ -490,18 +549,110 @@ pub trait SSABuilder: Builder {
                 signed,
             });
         } else {
-            self.push_op(OpIMul {
+            // The low 32 bits are signedness-independent: reuse the
+            // 3-XMAD sequence instead of the microcoded IMUL. Only the
+            // high half stays on legacy IMUL.HI for now.
+            let lo = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: lo.into(),
+                srcs: [x.clone(), y.clone(), 0.into()],
+                a_hi: false,
+                b_hi: false,
+                psl: false,
+                mrg: false,
+                cbcc: false,
+                signed: [false; 2],
+            });
+            let t = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: t.into(),
+                srcs: [x.clone(), y.clone(), 0.into()],
+                a_hi: false,
+                b_hi: true,
+                psl: false,
+                mrg: true,
+                cbcc: false,
+                signed: [false; 2],
+            });
+            self.push_op(OpXmad {
                 dst: dst[0].into(),
-                srcs: [x.clone(), y.clone()],
-                signed: [signed; 2],
-                high: false,
+                srcs: [x.clone(), t.into(), lo.into()],
+                a_hi: true,
+                b_hi: true,
+                psl: true,
+                mrg: false,
+                cbcc: true,
+                signed: [false; 2],
             });
-            self.push_op(OpIMul {
-                dst: dst[1].into(),
-                srcs: [x, y],
-                signed: [signed; 2],
-                high: true,
+            // High half: 16-bit long multiplication with overflow-free
+            // grouping (p0 = lo16 product from above):
+            //   tt = (p0 >> 16) + p1.lo16 + p2.lo16
+            //   hi = p3 + (p1 >> 16) + (p2 >> 16) + (tt >> 16)
+            // and for the signed case hi -= (x<0 ? y : 0) + (y<0 ? x : 0).
+            let p1 = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: p1.into(),
+                srcs: [x.clone(), y.clone(), 0.into()],
+                a_hi: false, b_hi: true, psl: false, mrg: false,
+                cbcc: false, signed: [false; 2],
             });
+            let p2 = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: p2.into(),
+                srcs: [x.clone(), y.clone(), 0.into()],
+                a_hi: true, b_hi: false, psl: false, mrg: false,
+                cbcc: false, signed: [false; 2],
+            });
+            let p3 = self.alloc_ssa(RegFile::GPR);
+            self.push_op(OpXmad {
+                dst: p3.into(),
+                srcs: [x.clone(), y.clone(), 0.into()],
+                a_hi: true, b_hi: true, psl: false, mrg: false,
+                cbcc: false, signed: [false; 2],
+            });
+            let iadd = |b: &mut Self, xs: Src, ys: Src| -> SSAValue {
+                let d = b.alloc_ssa(RegFile::GPR);
+                b.push_op(OpIAdd2 {
+                    dst: d.into(),
+                    carry_out: Dst::None,
+                    srcs: [xs, ys],
+                });
+                d
+            };
+            let band = |b: &mut Self, xs: Src, ys: Src| -> SSAValue {
+                let d = b.alloc_ssa(RegFile::GPR);
+                b.lop2_to(d.into(), LogicOp2::And, xs, ys);
+                d
+            };
+            let p0h = self.shr(lo.into(), 16.into(), false);
+            let p1l = band(self, p1.into(), 0xffff.into());
+            let p2l = band(self, p2.into(), 0xffff.into());
+            let t01 = iadd(self, p0h.into(), p1l.into());
+            let tt = iadd(self, t01.into(), p2l.into());
+            let tth = self.shr(tt.into(), 16.into(), false);
+            let p1h = self.shr(p1.into(), 16.into(), false);
+            let p2h = self.shr(p2.into(), 16.into(), false);
+            let h0 = iadd(self, p3.into(), p1h.into());
+            let h1 = iadd(self, h0.into(), p2h.into());
+            if !signed {
+                self.push_op(OpIAdd2 {
+                    dst: dst[1].into(),
+                    carry_out: Dst::None,
+                    srcs: [h1.into(), tth.into()],
+                });
+            } else {
+                let h2 = iadd(self, h1.into(), tth.into());
+                let sx = self.shr(x.clone(), 31.into(), true);
+                let cx = band(self, sx.into(), y.clone());
+                let sy = self.shr(y, 31.into(), true);
+                let cy = band(self, sy.into(), x);
+                let h3 = iadd(self, h2.into(), Src::from(cx).ineg());
+                self.push_op(OpIAdd2 {
+                    dst: dst[1].into(),
+                    carry_out: Dst::None,
+                    srcs: [h3.into(), Src::from(cy).ineg()],
+                });
+            }
         }
         dst
     }
