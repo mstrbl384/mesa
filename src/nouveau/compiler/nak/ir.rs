@@ -4054,6 +4054,58 @@ impl DisplayOp for OpIMul {
     }
 }
 
+/// Only used on SM50: d = (sel16(srcs[0]) * sel16(srcs[1])) [<<16] + srcs[2]
+///
+/// Maxwell/Pascal's full-rate 16x16+32 integer multiply-add. 32x32
+/// multiplies are built out of three of these; the legacy IMUL opcode is
+/// microcoded and much slower.
+#[repr(C)]
+#[derive(SrcsAsSlice, DstsAsSlice)]
+pub struct OpXmad {
+    #[dst_type(GPR)]
+    pub dst: Dst,
+
+    #[src_type(ALU)]
+    pub srcs: [Src; 3],
+
+    /// Use the high 16 bits of srcs[0] / srcs[1]
+    pub a_hi: bool,
+    pub b_hi: bool,
+    /// Shift the 32-bit product left by 16 before the add (PSL)
+    pub psl: bool,
+    /// Merge: d = {(a16*b16).lo16, srcs[2].lo16} (MRG)
+    pub mrg: bool,
+    /// Add the carry of srcs[2].lo16 + product into bit 16 (CBCC)
+    pub cbcc: bool,
+    /// Sign-extend the 16-bit sources
+    pub signed: [bool; 2],
+}
+
+impl DisplayOp for OpXmad {
+    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "xmad")?;
+        if self.psl {
+            write!(f, ".psl")?;
+        }
+        if self.mrg {
+            write!(f, ".mrg")?;
+        }
+        if self.cbcc {
+            write!(f, ".cbcc")?;
+        }
+        write!(
+            f,
+            " {}{} {}{} {}",
+            self.srcs[0],
+            if self.a_hi { ".hi" } else { ".lo" },
+            self.srcs[1],
+            if self.b_hi { ".hi" } else { ".lo" },
+            self.srcs[2]
+        )
+    }
+}
+impl_display_for_op!(OpXmad);
+
 #[repr(C)]
 #[derive(SrcsAsSlice, DstsAsSlice)]
 pub struct OpIMad64 {
@@ -8118,6 +8170,7 @@ pub enum Op {
     IMad(Box<OpIMad>),
     IMad64(Box<OpIMad64>),
     IMul(Box<OpIMul>),
+    Xmad(Box<OpXmad>),
     IMnMx(Box<OpIMnMx>),
     ISetP(Box<OpISetP>),
     Lea(Box<OpLea>),
@@ -8282,6 +8335,7 @@ impl Op {
             // Integer ALU
             Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
             Op::IMad(_) | Op::IMul(_) => sm >= 70,
+            Op::Xmad(_) => true,
             Op::BMsk(_)
             | Op::IAbs(_)
             | Op::IAdd2(_)
@@ -8464,6 +8518,7 @@ impl Op {
             | Op::PopC(_)
             | Op::IMad(_)
             | Op::IMul(_)
+            | Op::Xmad(_)
             | Op::BMsk(_)
             | Op::IAbs(_)
             | Op::IAdd2(_)
@@ -9033,6 +9088,7 @@ impl Instr {
             | Op::IMad(_)
             | Op::IMad64(_)
             | Op::IMul(_)
+            | Op::Xmad(_)
             | Op::IMnMx(_)
             | Op::ISetP(_)
             | Op::Lea(_)

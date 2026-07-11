@@ -332,6 +332,12 @@ impl SM50Encoder<'_> {
         self.set_field(range, u);
     }
 
+    fn set_src_imm_u16(&mut self, range: Range<usize>, u: u32) {
+        assert!(range.len() == 16);
+        assert!(u <= 0xffff);
+        self.set_field(range, u);
+    }
+
     fn set_src_imm_i20(
         &mut self,
         range: Range<usize>,
@@ -1447,6 +1453,65 @@ impl SM50Op for OpIMul {
 
         e.set_dst(&self.dst);
         e.set_reg_src(8..16, &self.srcs[0]);
+    }
+}
+
+impl SM50Op for OpXmad {
+    fn legalize(&mut self, b: &mut LegalizeBuilder) {
+        use RegFile::GPR;
+        b.copy_alu_src_if_not_reg(&mut self.srcs[0], GPR, SrcType::ALU);
+        // srcs[1] ("b") may stay a 16-bit immediate: the hardware has a
+        // dedicated encoding for it (opcode 0x3600). But the immediate
+        // encoding has no hi/lo selection, so it's only safe when b_hi is
+        // false. imul_2x32_64's chain (unlike imul()'s 2-XMAD path for a
+        // known 16-bit constant) has no small-constant special case and
+        // does use b_hi: true with what can be an immediate srcs[1] --
+        // caught by the encoder's own assert during testing, not by
+        // inspection, so keep forcing GPR whenever b_hi is set.
+        if self.b_hi {
+            b.copy_alu_src_if_not_reg(&mut self.srcs[1], GPR, SrcType::ALU);
+        } else {
+            b.copy_alu_src_if_not_reg_or_u16_imm(
+                &mut self.srcs[1],
+                GPR,
+                SrcType::ALU,
+            );
+        }
+        b.copy_alu_src_if_not_reg(&mut self.srcs[2], GPR, SrcType::ALU);
+    }
+
+    fn encode(&self, e: &mut SM50Encoder<'_>) {
+        assert!(self.srcs[0].is_unmodified());
+        assert!(self.srcs[2].is_unmodified());
+
+        match &self.srcs[1].src_ref {
+            SrcRef::Zero | SrcRef::Reg(_) => {
+                assert!(self.srcs[1].is_unmodified());
+                e.set_opcode(0x5b00);
+                e.set_reg_src(20..28, &self.srcs[1]);
+                e.set_bit(35, self.b_hi);
+            }
+            SrcRef::Imm32(imm32) => {
+                assert!(self.srcs[1].is_unmodified());
+                assert!(*imm32 <= 0xffff);
+                // No hi/lo selection on an immediate: the 16 bits encoded
+                // are already exactly the value the lowering wants.
+                assert!(!self.b_hi);
+                e.set_opcode(0x3600);
+                e.set_src_imm_u16(20..36, *imm32);
+            }
+            src => panic!("Invalid xmad src1: {src}"),
+        }
+
+        e.set_dst(&self.dst);
+        e.set_reg_src(8..16, &self.srcs[0]);
+        e.set_reg_src(39..47, &self.srcs[2]);
+        e.set_bit(36, self.psl);
+        e.set_bit(37, self.mrg);
+        e.set_bit(48, self.signed[0]);
+        e.set_bit(49, self.signed[1]);
+        e.set_bit(52, self.cbcc);
+        e.set_bit(53, self.a_hi);
     }
 }
 
@@ -3327,6 +3392,7 @@ macro_rules! sm50_op_match {
             Op::I2I($x) => $y,
             Op::IMad($x) => $y,
             Op::IMul($x) => $y,
+            Op::Xmad($x) => $y,
             Op::IMnMx($x) => $y,
             Op::ISetP($x) => $y,
             Op::Tex($x) => $y,

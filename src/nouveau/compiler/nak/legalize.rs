@@ -244,6 +244,19 @@ pub trait LegalizeBuildHelpers: SSABuilder {
         }
     }
 
+    fn copy_alu_src_if_not_reg_or_u16_imm(
+        &mut self,
+        src: &mut Src,
+        reg_file: RegFile,
+        src_type: SrcType,
+    ) {
+        let is_u16_imm =
+            matches!(&src.src_ref, SrcRef::Imm32(u) if *u <= 0xffff);
+        if !src_is_reg(src, reg_file) && !is_u16_imm {
+            self.copy_alu_src(src, reg_file, src_type);
+        }
+    }
+
     fn copy_alu_src_if_imm(
         &mut self,
         src: &mut Src,

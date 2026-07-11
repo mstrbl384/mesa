@@ -116,6 +116,7 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
         | Op::PopC(_)
         | Op::IMad(_)
         | Op::IMul(_)
+        | Op::Xmad(_)
         | Op::BMsk(_)
         | Op::IAbs(_)
         | Op::IAdd2(_)
