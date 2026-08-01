@@ -42,6 +42,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
 
     let mut last_memory_op = None;
     let mut last_barrier_op = None;
+    let mut last_carry_op = None;
 
     for ip in (0..instrs.len()).rev() {
         let instr = &instrs[ip];
@@ -65,6 +66,17 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                 }
                 last_memory_op = Some(ip);
             }
+        }
+
+        // RegFile::Carry has exactly one physical register and no spill
+        // implementation: two carry-touching instructions must never be
+        // reordered past each other, or the allocator can end up needing
+        // two live carries at once and panic. See instr_touches_carry.
+        if instr_touches_carry(instr) {
+            if let Some(carry_ip) = last_carry_op {
+                g.add_edge(ip, carry_ip, EdgeLabel { latency: 0 });
+            }
+            last_carry_op = Some(ip);
         }
 
         uses.for_each_instr_dst_mut(instr, |i, u| {

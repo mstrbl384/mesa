@@ -81,6 +81,21 @@ pub enum SideEffect {
     Barrier,
 }
 
+/// True if this instruction reads or writes a RegFile::Carry value.
+///
+/// The register allocator has no spill implementation for RegFile::Carry
+/// (which has exactly one physical register on SM50), so two independent
+/// carry chains (e.g. two 64-bit `iadd`/`iadd.x` address computations, or
+/// an XMAD `.CBCC` chain) must never be live at the same time or
+/// allocation panics. The dependency-graph builders use this to serialize
+/// carry-touching instructions the same way they already serialize
+/// memory/barrier ops, so the scheduler never creates an overlap the
+/// allocator can't handle.
+pub fn instr_touches_carry(instr: &Instr) -> bool {
+    instr.dsts().iter().any(|d| d.file() == Some(RegFile::Carry))
+        || instr.srcs().iter().any(|s| s.src_ref.is_carry())
+}
+
 pub fn side_effect_type(op: &Op) -> SideEffect {
     match op {
         // Float ALU

@@ -611,6 +611,25 @@ fn get_iadd_int(a: &mut Acorn) -> u32 {
     }
 }
 
+fn get_imul_int(a: &mut Acorn) -> u32 {
+    let x = a.get_uint(37);
+    match x >> 32 {
+        0 => 0,
+        1 => 1,
+        2 => 1 << 31,
+        3 => (1 << 31) - 1,
+        4 => u32::MAX,
+        5 => u32::MAX - 1,
+        // A high-16-bits-only value and a low-16-bits-only value, to bias
+        // toward exercising every 16x16 cross-term in the 3-XMAD chains
+        // (a value with a zero half can accidentally hide a missing
+        // cross-term that a fully random value wouldn't).
+        6 => (x as u32) & 0xffff0000,
+        7 => (x as u32) & 0x0000ffff,
+        _ => x as u32,
+    }
+}
+
 #[test]
 fn test_op_iadd2() {
     if RunSingleton::get().sm.sm() < 70 {
@@ -1288,11 +1307,22 @@ fn test_imul_general_32x32() {
     // (non-16-bit-constant) 3-XMAD path directly; VP9 (this lowering's
     // main real-world benchmark) mostly hits the 16-bit-constant 2-XMAD
     // path instead (DCT coefficients, strides), so it doesn't cover
-    // this. Test vectors include operands with a nonzero high 16 bits
-    // on both sides, specifically to exercise every cross-term.
+    // this. A handful of hand-picked cross-term-exercising cases plus a
+    // batch of biased-random ones (get_imul_int favors exact powers of
+    // two, all-ones, and half-zero values, which are exactly the kind
+    // of input most likely to expose a missing cross-term).
     let run = RunSingleton::get();
+    let invocations = 256;
 
-    let cases: &[(u32, u32)] = &[
+    let mut b = TestShaderBuilder::new(&run.sm);
+    let x = b.ld_test_data(0, MemType::B32)[0];
+    let y = b.ld_test_data(4, MemType::B32)[0];
+    let dst = b.imul(x.into(), y.into());
+    b.st_test_data(8, MemType::B32, dst.into());
+
+    let bin = b.compile();
+
+    let hand_picked: &[(u32, u32)] = &[
         (3, 5),
         (0x00020003, 5),
         (0x00010001, 0x00010001),
@@ -1301,64 +1331,181 @@ fn test_imul_general_32x32() {
         (0xFFFFFFFF, 0xFFFFFFFF),
     ];
 
-    for &(xv, yv) in cases {
-        let mut b = TestShaderBuilder::new(&run.sm);
-        let x = b.ld_test_data(0, MemType::B32)[0];
-        let y = b.ld_test_data(4, MemType::B32)[0];
-        let dst = b.imul(x.into(), y.into());
-        b.st_test_data(8, MemType::B32, dst.into());
+    let mut a = Acorn::new();
+    let mut data = Vec::new();
+    for &(xv, yv) in hand_picked {
+        data.push([xv, yv, 0]);
+    }
+    for _ in 0..invocations {
+        data.push([get_imul_int(&mut a), get_imul_int(&mut a), 0]);
+    }
 
-        let bin = b.compile();
+    run.run.run(&bin, &mut data).unwrap();
 
-        let mut data = vec![[xv, yv, 0]];
-        run.run.run(&bin, &mut data).unwrap();
-
+    for d in &data {
+        let (xv, yv) = (d[0], d[1]);
         let expect = xv.wrapping_mul(yv);
         assert_eq!(
-            data[0][2], expect,
+            d[2], expect,
             "x={:#010x} y={:#010x}: got {:#010x}, expected {:#010x}",
-            xv, yv, data[0][2], expect
+            xv, yv, d[2], expect
         );
     }
 }
 
 #[test]
-fn test_imul_2x32_64_signed() {
-    // Directly exercises SSABuilder::imul_2x32_64's signed high-32-bit
-    // correction on real SM50 hardware, including the case where both
-    // operands are negative (two separate wrapping subtractions could
-    // in principle lose a borrow there; verified they don't).
+fn test_imul_2x32_64() {
+    // Directly exercises SSABuilder::imul_2x32_64's low+high 32-bit
+    // computation on real SM50 hardware, both signed and unsigned, with
+    // hand-picked edge cases (including both operands negative, where
+    // two separate wrapping subtractions in the signed correction could
+    // in principle lose a borrow) plus a batch of biased-random ones.
     let run = RunSingleton::get();
+    let invocations = 256;
 
-    let cases: &[(i32, i32)] = &[
-        (-1, -1),
-        (-1, 1),
-        (1, -1),
-        (i32::MIN, i32::MIN),
-        (i32::MIN, -1),
-        (-12345, -6789),
-        (12345, -6789),
-    ];
-
-    for &(xv, yv) in cases {
+    for signed in [false, true] {
         let mut b = TestShaderBuilder::new(&run.sm);
         let x = b.ld_test_data(0, MemType::B32)[0];
         let y = b.ld_test_data(4, MemType::B32)[0];
-        let dst = b.imul_2x32_64(x.into(), y.into(), true);
+        let dst = b.imul_2x32_64(x.into(), y.into(), signed);
         b.st_test_data(8, MemType::B32, dst[0].into());
         b.st_test_data(12, MemType::B32, dst[1].into());
 
         let bin = b.compile();
 
-        let mut data = vec![[xv as u32, yv as u32, 0, 0]];
+        let hand_picked: &[(u32, u32)] = &[
+            (0xFFFFFFFF, 0xFFFFFFFF), // (-1, -1) if signed
+            (0xFFFFFFFF, 1),
+            (1, 0xFFFFFFFF),
+            (0x80000000, 0x80000000), // (i32::MIN, i32::MIN) if signed
+            (0x80000000, 0xFFFFFFFF),
+            (0xFFFFCFC7, 0xFFFFE53B), // (-12345, -6789) if signed
+            (12345, 0xFFFFE53B),
+        ];
+
+        let mut a = Acorn::new();
+        let mut data = Vec::new();
+        for &(xv, yv) in hand_picked {
+            data.push([xv, yv, 0, 0]);
+        }
+        for _ in 0..invocations {
+            data.push([get_imul_int(&mut a), get_imul_int(&mut a), 0, 0]);
+        }
+
         run.run.run(&bin, &mut data).unwrap();
 
-        let expect = (i64::from(xv)).wrapping_mul(i64::from(yv)) as u64;
-        let got = u64::from(data[0][2]) | (u64::from(data[0][3]) << 32);
+        for d in &data {
+            let (xv, yv) = (d[0], d[1]);
+            let expect: u64 = if signed {
+                (i64::from(xv as i32)).wrapping_mul(i64::from(yv as i32))
+                    as u64
+            } else {
+                u64::from(xv) * u64::from(yv)
+            };
+            let got = u64::from(d[2]) | (u64::from(d[3]) << 32);
+            assert_eq!(
+                got, expect,
+                "signed={} x={:#010x} y={:#010x}: got {:#018x}, expected {:#018x}",
+                signed, xv, yv, got, expect
+            );
+        }
+    }
+}
+
+#[test]
+fn test_iadd64_many_independent() {
+    // Basic correctness check for many (16) independent iadd64() calls
+    // in a single block, interspersed with independent loads/adds.
+    //
+    // This does NOT reproduce, as a negative control, the RegFile::Carry
+    // register-allocator crash the scheduling fix in
+    // opt_instr_sched_common.rs::instr_touches_carry addresses (verified
+    // by running it against a build with that fix reverted: it still
+    // passes, meaning this specific construction doesn't make the list
+    // scheduler interleave two carry chains). The fix's edges preserve
+    // whatever relative order carry-touching instructions are already in
+    // when a scheduling pass runs; they don't reorder an
+    // already-interleaved sequence into a valid one. So the meaningful
+    // adversarial case is "does *this* scheduler's priority heuristic
+    // ever choose, on its own, to move something between an
+    // originally-adjacent producer/consumer pair" -- a simple large
+    // count of structurally-identical independent chains apparently
+    // isn't enough pressure to trigger that with the current heuristic.
+    // Real regression coverage for that crash is the shader-db corpus
+    // (4 previously-crashing real-world pipeline hashes in
+    // parallel-rdp/subgroup.foz, now clean; full corpus replay 0 panics
+    // — see nak-sm50-perf/SHADER-DB.md), not a synthetic unit test here.
+    let run = RunSingleton::get();
+    const N: usize = 16;
+    // Layout: N * (x_lo, x_hi, y_lo, y_hi), then 1 filler u32, then
+    // N * (result_lo, result_hi).
+    const ROW: usize = N * 4 + 1 + N * 2;
+
+    let mut b = TestShaderBuilder::new(&run.sm);
+    let filler = b.ld_test_data((N * 16) as u16, MemType::B32)[0];
+    let mut results = Vec::with_capacity(N);
+    for i in 0..N {
+        let base = (i * 16) as u16;
+        let x = Src::from([
+            b.ld_test_data(base, MemType::B32)[0],
+            b.ld_test_data(base + 4, MemType::B32)[0],
+        ]);
+        let y = Src::from([
+            b.ld_test_data(base + 8, MemType::B32)[0],
+            b.ld_test_data(base + 12, MemType::B32)[0],
+        ]);
+        let dst = b.iadd64(x, y, 0.into());
+        // Fold in the (independently loaded) filler value too, purely
+        // to give the scheduler something unrelated to interleave
+        // with around each carry chain.
+        let dst0 = b.iadd(dst[0].into(), filler.into(), 0.into());
+        results.push((dst0, dst[1]));
+    }
+    for (i, (lo, hi)) in results.into_iter().enumerate() {
+        let out = (N * 16 + 4 + i * 8) as u16;
+        b.st_test_data(out, MemType::B32, lo.into());
+        b.st_test_data(out + 4, MemType::B32, hi.into());
+    }
+
+    let bin = b.compile();
+
+    let mut a = Acorn::new();
+    let mut pairs = [(0u64, 0u64); N];
+    let mut row = [0u32; ROW];
+    for i in 0..N {
+        let x = u64::from(get_imul_int(&mut a))
+            | (u64::from(get_imul_int(&mut a)) << 32);
+        let y = u64::from(get_imul_int(&mut a))
+            | (u64::from(get_imul_int(&mut a)) << 32);
+        pairs[i] = (x, y);
+        row[i * 4] = x as u32;
+        row[i * 4 + 1] = (x >> 32) as u32;
+        row[i * 4 + 2] = y as u32;
+        row[i * 4 + 3] = (y >> 32) as u32;
+    }
+    let filler_val = get_imul_int(&mut a);
+    row[N * 4] = filler_val;
+
+    let mut data = [row];
+    run.run.run(&bin, &mut data).unwrap();
+    let row = data[0];
+
+    for (i, &(x, y)) in pairs.iter().enumerate() {
+        let out_base = N * 4 + 1 + i * 2;
+        let got =
+            u64::from(row[out_base]) | (u64::from(row[out_base + 1]) << 32);
+        // Matches exactly what the shader computes: iadd64(x, y) gives
+        // the true 64-bit sum; only the low word then gets `filler`
+        // added on top, wrapping at 32 bits with no carry into the
+        // high word (the high word is stored unmodified).
+        let sum64 = x.wrapping_add(y);
+        let expect_lo = (sum64 as u32).wrapping_add(filler_val);
+        let expect_hi = (sum64 >> 32) as u32;
+        let expect = u64::from(expect_lo) | (u64::from(expect_hi) << 32);
         assert_eq!(
             got, expect,
-            "x={} y={}: got {:#018x}, expected {:#018x}",
-            xv, yv, got, expect
+            "pair {}: x={:#018x} y={:#018x} filler={:#010x}: got {:#018x}, expected {:#018x}",
+            i, x, y, filler_val, got, expect
         );
     }
 }

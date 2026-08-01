@@ -5,8 +5,9 @@ use crate::api::{GetDebugFlags, DEBUG};
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, LiveSet, Liveness, SimpleLiveness};
 use crate::opt_instr_sched_common::{
-    calc_statistics, estimate_variable_latency, side_effect_type, DepGraph,
-    EdgeLabel, FutureReadyInstr, ReadyInstr, SideEffect,
+    calc_statistics, estimate_variable_latency, instr_touches_carry,
+    side_effect_type, DepGraph, EdgeLabel, FutureReadyInstr, ReadyInstr,
+    SideEffect,
 };
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
@@ -96,6 +97,17 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                 }
                 last_memory_op = Some(ip);
             }
+        }
+
+        // RegFile::Carry has exactly one physical register and no spill
+        // implementation: two carry-touching instructions must never be
+        // reordered past each other, or the allocator can end up needing
+        // two live carries at once and panic. See instr_touches_carry.
+        if instr_touches_carry(instr) {
+            if let Some(carry_ip) = last_carry_op {
+                g.add_edge(carry_ip, ip, EdgeLabel { latency: 0 });
+            }
+            last_carry_op = Some(ip);
         }
 
         for (i, src) in instr.srcs().iter().enumerate() {
