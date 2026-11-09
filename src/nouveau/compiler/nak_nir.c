@@ -1252,7 +1252,7 @@ nak_nir_lower_load_store(nir_shader *nir, const struct nak_compiler *nak)
             }
             case nir_intrinsic_load_global_bounded:
             case nir_intrinsic_load_global_constant_bounded: {
-               assert(nak->sm >= 73);
+               assert(nak->sm >= 73 || (nak->sm >= 50 && nak->sm < 70));
 
                nir_src *base = &intr->src[0];
                nir_src *offset = &intr->src[1];

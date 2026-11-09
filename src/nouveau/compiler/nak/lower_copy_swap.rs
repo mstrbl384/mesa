@@ -252,6 +252,49 @@ impl LowerCopySwap {
         }
     }
 
+    /// Lower the bounded-load predicate to complementary instruction
+    /// predicates. Lanes that fail the bounds check receive zero.
+    ///
+    ///     @!p mov dst[i], 0
+    ///     @p  ld  dst, [addr]
+    ///
+    /// The mov only writes lanes that do not load, so it is fine if dst
+    /// overlaps addr.
+    fn lower_pred_ld(&mut self, b: &mut impl Builder, mut ld: OpLd) {
+        let pred = match &ld.pred.src_ref {
+            SrcRef::True => true.into(),
+            SrcRef::False => false.into(),
+            SrcRef::Reg(reg) => {
+                assert!(reg.file() == RegFile::Pred);
+                Pred {
+                    pred_ref: PredRef::Reg(*reg),
+                    pred_inv: false,
+                }
+            }
+            _ => panic!("Invalid ld predicate"),
+        };
+        let pred = if ld.pred.src_mod.is_bnot() {
+            pred.bnot()
+        } else {
+            pred
+        };
+        ld.pred = true.into();
+
+        if !pred.is_true() {
+            let dst = *ld.dst.as_reg().unwrap();
+            for c in 0..dst.comps() {
+                b.predicate(pred.bnot()).push_op(OpMov {
+                    dst: dst.comp(c).into(),
+                    src: Src::ZERO,
+                    quad_lanes: 0xf,
+                });
+            }
+        }
+        if !pred.is_false() {
+            b.predicate(pred).push_op(ld);
+        }
+    }
+
     fn run(&mut self, s: &mut Shader) {
         let sm = s.sm;
         s.map_instrs(|instr: Instr, _| -> MappedInstrs {
@@ -290,6 +333,12 @@ impl LowerCopySwap {
                         }));
                     }
                     self.lower_swap(&mut b, *swap);
+                    b.into_mapped_instrs()
+                }
+                Op::Ld(ld) if (50..70).contains(&sm.sm()) && !ld.pred.is_true() => {
+                    assert!(instr.pred.is_true());
+                    let mut b = InstrBuilder::new(sm);
+                    self.lower_pred_ld(&mut b, *ld);
                     b.into_mapped_instrs()
                 }
                 _ => [instr].into(),

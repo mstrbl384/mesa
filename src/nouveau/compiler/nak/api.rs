@@ -187,7 +187,9 @@ fn nir_options(dev: &nv_device_info) -> nir_shader_compiler_options {
         has_pack_half_2x16_rtz: true,
         has_bfm: dev.sm >= 70,
         discard_is_demote: true,
-        has_load_global_bounded: dev.sm >= 73,
+        // SM50 emulates the predicated load in lower_copy_swap
+        has_load_global_bounded: dev.sm >= 73
+            || (dev.sm >= 50 && dev.sm < 70),
         vectorize_vec2_16bit: true,
 
         max_unroll_iterations: 32,
