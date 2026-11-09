@@ -119,6 +119,15 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                 g.add_edge(ip, w_ip, EdgeLabel { latency });
             }
         });
+        if (50..70).contains(&sm.sm()) {
+            uses.for_each_instr_pred_mut(instr, |u| {
+                if let Some((w_ip, w_dst_idx)) = u.write {
+                    let latency =
+                        sm.war_latency(&instr.op, 0, &instrs[w_ip].op, w_dst_idx);
+                    g.add_edge(ip, w_ip, EdgeLabel { latency });
+                }
+            });
+        }
 
         // We're iterating in reverse, so writes are logically first
         uses.for_each_instr_dst_mut(instr, |i, c| {
