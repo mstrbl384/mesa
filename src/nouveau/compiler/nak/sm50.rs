@@ -724,7 +724,8 @@ impl SM50Op for OpFMul {
             match &self.srcs[1].src_ref {
                 SrcRef::Zero | SrcRef::Reg(_) => {
                     e.set_opcode(0x5c68);
-                    e.set_reg_src(20..28, &self.srcs[1]);
+                    // fneg is folded into the shared bit 48 below
+                    e.set_reg_src_ref(20..28, &self.srcs[1].src_ref);
                 }
                 SrcRef::Imm32(imm32) => {
                     e.set_opcode(0x3868);
