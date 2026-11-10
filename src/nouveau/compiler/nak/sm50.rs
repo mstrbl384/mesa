@@ -3390,6 +3390,142 @@ impl SM50Op for OpOut {
     }
 }
 
+//
+// Packed fp16 (SM53 and SM60/SM62).  Bit layout from the yuzu/Citron Maxwell
+// decoders (shader_recompiler/frontend/maxwell/translate/impl/
+// half_floating_point_*.cpp), which target the same GM20B.
+//
+
+fn sm50_has_fp16x2(sm: u8) -> bool {
+    matches!(sm, 53 | 60 | 62)
+}
+
+impl SM50Encoder<'_> {
+    fn set_f16v2_swizzle(&mut self, range: Range<usize>, src: &Src) {
+        // 0 = H1_H0, 1 = F32, 2 = H0_H0, 3 = H1_H1
+        self.set_field(
+            range,
+            match src.src_swizzle {
+                SrcSwizzle::None => 0_u8,
+                SrcSwizzle::Xx => 2_u8,
+                SrcSwizzle::Yy => 3_u8,
+            },
+        );
+    }
+
+    fn set_f16v2_precision(&mut self, range: Range<usize>, ftz: bool, dnz: bool) {
+        // 0 = none, 1 = FTZ, 2 = FMZ
+        self.set_field(range, if dnz { 2_u8 } else if ftz { 1_u8 } else { 0_u8 });
+    }
+}
+
+fn legalize_f16v2_srcs(srcs: &mut [Src], b: &mut LegalizeBuilder) {
+    for src in srcs {
+        b.copy_alu_src_if_not_reg(src, RegFile::GPR, SrcType::F16v2);
+    }
+}
+
+impl SM50Op for OpHAdd2 {
+    fn legalize(&mut self, b: &mut LegalizeBuilder) {
+        legalize_f16v2_srcs(&mut self.srcs, b);
+    }
+
+    fn encode(&self, e: &mut SM50Encoder<'_>) {
+        assert!(sm50_has_fp16x2(e.sm.sm));
+        assert!(!self.f32);
+        e.set_opcode(0x5d10);
+        e.set_dst(&self.dst);
+        e.set_reg_fmod_src(8..16, 44, 43, &self.srcs[0]);
+        e.set_f16v2_swizzle(47..49, &self.srcs[0]);
+        e.set_reg_fmod_src(20..28, 30, 31, &self.srcs[1]);
+        e.set_f16v2_swizzle(28..30, &self.srcs[1]);
+        e.set_bit(32, self.saturate);
+        e.set_bit(39, self.ftz);
+        e.set_field(49..51, 0_u8); // merge: H1_H0
+    }
+}
+
+impl SM50Op for OpHMul2 {
+    fn legalize(&mut self, b: &mut LegalizeBuilder) {
+        legalize_f16v2_srcs(&mut self.srcs, b);
+    }
+
+    fn encode(&self, e: &mut SM50Encoder<'_>) {
+        assert!(sm50_has_fp16x2(e.sm.sm));
+        e.set_opcode(0x5d08);
+        e.set_dst(&self.dst);
+        // The register form has no fneg on src0: fold it into src1.
+        let fneg = self.srcs[0].src_mod.has_fneg()
+            ^ self.srcs[1].src_mod.has_fneg();
+        e.set_reg_src_ref(8..16, &self.srcs[0].src_ref);
+        e.set_bit(44, self.srcs[0].src_mod.has_fabs());
+        e.set_f16v2_swizzle(47..49, &self.srcs[0]);
+        e.set_reg_src_ref(20..28, &self.srcs[1].src_ref);
+        e.set_bit(30, self.srcs[1].src_mod.has_fabs());
+        e.set_bit(31, fneg);
+        e.set_f16v2_swizzle(28..30, &self.srcs[1]);
+        e.set_bit(32, self.saturate);
+        e.set_f16v2_precision(39..41, self.ftz, self.dnz);
+        e.set_field(49..51, 0_u8); // merge: H1_H0
+    }
+}
+
+impl SM50Op for OpHFma2 {
+    fn legalize(&mut self, b: &mut LegalizeBuilder) {
+        // HFMA2 has no fabs modifiers
+        for src in &mut self.srcs {
+            b.copy_alu_src_if_fabs(src, RegFile::GPR, SrcType::F16v2);
+        }
+        legalize_f16v2_srcs(&mut self.srcs, b);
+    }
+
+    fn encode(&self, e: &mut SM50Encoder<'_>) {
+        assert!(sm50_has_fp16x2(e.sm.sm));
+        assert!(!self.f32);
+        for src in &self.srcs {
+            assert!(!src.src_mod.has_fabs());
+        }
+        e.set_opcode(0x5d00);
+        e.set_dst(&self.dst);
+        // One fneg for the product, on src1
+        let fneg_fmul = self.srcs[0].src_mod.has_fneg()
+            ^ self.srcs[1].src_mod.has_fneg();
+        e.set_reg_src_ref(8..16, &self.srcs[0].src_ref);
+        e.set_f16v2_swizzle(47..49, &self.srcs[0]);
+        e.set_reg_src_ref(20..28, &self.srcs[1].src_ref);
+        e.set_f16v2_swizzle(28..30, &self.srcs[1]);
+        e.set_bit(31, fneg_fmul);
+        e.set_reg_src_ref(39..47, &self.srcs[2].src_ref);
+        e.set_f16v2_swizzle(35..37, &self.srcs[2]);
+        e.set_bit(30, self.srcs[2].src_mod.has_fneg());
+        e.set_bit(32, self.saturate);
+        e.set_f16v2_precision(37..39, self.ftz, self.dnz);
+        e.set_field(49..51, 0_u8); // merge: H1_H0
+    }
+}
+
+impl SM50Op for OpHSetP2 {
+    fn legalize(&mut self, b: &mut LegalizeBuilder) {
+        legalize_f16v2_srcs(&mut self.srcs, b);
+    }
+
+    fn encode(&self, e: &mut SM50Encoder<'_>) {
+        assert!(sm50_has_fp16x2(e.sm.sm));
+        e.set_opcode(0x5d20);
+        e.set_pred_dst(3..6, &self.dsts[0]);
+        e.set_pred_dst(0..3, &self.dsts[1]);
+        e.set_bit(6, self.ftz);
+        e.set_reg_fmod_src(8..16, 44, 43, &self.srcs[0]);
+        e.set_f16v2_swizzle(47..49, &self.srcs[0]);
+        e.set_reg_fmod_src(20..28, 30, 31, &self.srcs[1]);
+        e.set_f16v2_swizzle(28..30, &self.srcs[1]);
+        e.set_float_cmp_op(35..39, self.cmp_op);
+        e.set_pred_src(39..42, 42, &self.accum);
+        e.set_pred_set_op(45..47, self.set_op);
+        e.set_bit(49, self.horizontal);
+    }
+}
+
 macro_rules! sm50_op_match {
     ($op: expr, |$x: ident| $y: expr) => {
         match $op {
@@ -3397,6 +3533,10 @@ macro_rules! sm50_op_match {
             Op::FMnMx($x) => $y,
             Op::FMul($x) => $y,
             Op::FFma($x) => $y,
+            Op::HAdd2($x) => $y,
+            Op::HMul2($x) => $y,
+            Op::HFma2($x) => $y,
+            Op::HSetP2($x) => $y,
             Op::FSet($x) => $y,
             Op::FSetP($x) => $y,
             Op::FSwzAdd($x) => $y,
