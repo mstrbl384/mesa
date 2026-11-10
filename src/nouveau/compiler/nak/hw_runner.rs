@@ -22,6 +22,11 @@ use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+unsafe extern "C" {
+    fn util_flush_range(start: *mut c_void, size: usize);
+    fn util_flush_inval_range(start: *mut c_void, size: usize);
+}
+
 unsafe fn is_nvidia_device(dev: drmDevicePtr) -> bool {
     unsafe {
         match (*dev).bustype as u32 {
@@ -523,6 +528,12 @@ impl PushBuilder {
         unsafe {
             let push_map = self.bo.map;
             std::ptr::copy(self.p.as_ptr(), push_map.cast(), self.p.len());
+            if self.bo.dev.dev_info().type_ == NV_DEVICE_TYPE_SOC {
+                util_flush_range(
+                    self.bo.map,
+                    self.bo.bo.as_ref().size.try_into().unwrap(),
+                );
+            }
         }
 
         ctx.exec(push_addr, (self.p.len() * 4).try_into().unwrap())
@@ -636,6 +647,9 @@ impl PushBuilder {
                 qmd.map,
                 qmd_heap.qmd_size_B.try_into().unwrap(),
             );
+            if dev_info.type_ == NV_DEVICE_TYPE_SOC {
+                util_flush_range(qmd.map, qmd_heap.qmd_size_B.try_into().unwrap());
+            }
         }
 
         Ok(qmd)
@@ -770,6 +784,17 @@ impl Runner {
             config.qmd = Some(qmd);
         }
 
+        let is_soc = self.dev.dev_info().type_ == NV_DEVICE_TYPE_SOC;
+        if is_soc {
+            pb.p.push_mthd(cla0c0::InvalidateShaderCaches {
+                instruction: false,
+                data: true,
+                constant: false,
+                locks: false,
+                flush_data: true,
+            });
+        }
+
         let res = pb.submit(&self.ctx);
 
         for config in configs {
@@ -777,6 +802,9 @@ impl Runner {
             unsafe {
                 let data_map = pb.data(config.bo_data_offset);
                 if config.data_size > 0 {
+                    if is_soc {
+                        util_flush_inval_range(data_map, config.data_size);
+                    }
                     std::ptr::copy(data_map, config.data, config.data_size);
                 }
             }
