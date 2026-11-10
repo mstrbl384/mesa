@@ -1420,18 +1420,43 @@ impl<'a> ShaderFromNir<'a> {
                     FloatType::from_bits(alu.def.bit_size().into()),
                 )
                 .into(),
-            nir_op_i2f16 | nir_op_i2f32 | nir_op_i2f64 => {
+            nir_op_i2f16 | nir_op_i2f32 | nir_op_i2f64 | nir_op_u2f16
+            | nir_op_u2f32 | nir_op_u2f64 => {
+                let signed = matches!(alu.op, nir_op_i2f16 | nir_op_i2f32 | nir_op_i2f64);
                 let src_bits = alu.get_src(0).src.bit_size();
                 let dst_bits = alu.def.bit_size();
                 let dst_type = FloatType::from_bits(dst_bits.into());
                 let dst = b.alloc_ssa_vec(RegFile::GPR, dst_bits.div_ceil(32));
-                b.push_op(OpI2F {
-                    dst: dst.clone().into(),
-                    src: srcs(0),
-                    dst_type: dst_type,
-                    src_type: IntType::from_bits(src_bits.into(), true),
-                    rnd_mode: self.float_ctl[dst_type].rnd_mode,
-                });
+                if dst_bits == 16 && (50..70).contains(&self.sm.sm()) {
+                    // SM50 I2F with an F16 destination writes 0: convert
+                    // to F32 and then to F16, which is exact (any integer
+                    // that is not exact in F32 overflows F16 anyway).
+                    let tmp = b.alloc_ssa(RegFile::GPR);
+                    b.push_op(OpI2F {
+                        dst: tmp.into(),
+                        src: srcs(0),
+                        dst_type: FloatType::F32,
+                        src_type: IntType::from_bits(src_bits.into(), signed),
+                        rnd_mode: FRndMode::NearestEven,
+                    });
+                    b.push_op(OpF2F {
+                        dst: dst.clone().into(),
+                        src: tmp.into(),
+                        src_type: FloatType::F32,
+                        dst_type: FloatType::F16,
+                        ftz: false,
+                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
+                        integer_rnd: false,
+                    });
+                } else {
+                    b.push_op(OpI2F {
+                        dst: dst.clone().into(),
+                        src: srcs(0),
+                        dst_type,
+                        src_type: IntType::from_bits(src_bits.into(), signed),
+                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
+                    });
+                }
                 dst
             }
             nir_op_i2i8 | nir_op_i2i16 | nir_op_i2i32 | nir_op_i2i64
@@ -1754,20 +1779,6 @@ impl<'a> ShaderFromNir<'a> {
                     srcs: [srcs(0), srcs(1), srcs(2)],
                 });
                 dst.into()
-            }
-            nir_op_u2f16 | nir_op_u2f32 | nir_op_u2f64 => {
-                let src_bits = alu.get_src(0).src.bit_size();
-                let dst_bits = alu.def.bit_size();
-                let dst_type = FloatType::from_bits(dst_bits.into());
-                let dst = b.alloc_ssa_vec(RegFile::GPR, dst_bits.div_ceil(32));
-                b.push_op(OpI2F {
-                    dst: dst.clone().into(),
-                    src: srcs(0),
-                    dst_type: dst_type,
-                    src_type: IntType::from_bits(src_bits.into(), false),
-                    rnd_mode: self.float_ctl[dst_type].rnd_mode,
-                });
-                dst
             }
             nir_op_uadd_sat => {
                 let x = srcs(0).to_ssa();
