@@ -3071,3 +3071,392 @@ fn test_qmd_hw_decrement_dependence() -> io::Result<()> {
 
     Ok(())
 }
+
+//
+// Each variant runs the native packed op and the same math per half in
+// fp32 (F2F up, FADD/FMUL/FFMA/FSETP, F2F down) in one shader, then the
+// two are compared.  fp16 add and mul are exact in fp32, so they must match
+// bit for bit; fma inputs are kept small so the product is exact too.
+
+#[derive(Clone, Copy, Debug)]
+struct F16v2Variant {
+    neg: [bool; 3],
+    abs: [bool; 3],
+    swz: [u8; 3], // 0 none, 1 xx, 2 yy
+    sat: bool,
+}
+
+fn f16v2_swz(s: u8) -> SrcSwizzle {
+    match s {
+        1 => SrcSwizzle::Xx,
+        2 => SrcSwizzle::Yy,
+        _ => SrcSwizzle::None,
+    }
+}
+
+fn f16v2_native_src(x: SSAValue, v: &F16v2Variant, i: usize) -> Src {
+    let mut s: Src = x.into();
+    if v.abs[i] {
+        s = s.fabs();
+    }
+    if v.neg[i] {
+        s = s.fneg();
+    }
+    s.src_swizzle = f16v2_swz(v.swz[i]);
+    s
+}
+
+fn f16v2_ref_src(
+    b: &mut TestShaderBuilder,
+    x: SSAValue,
+    v: &F16v2Variant,
+    i: usize,
+    lane: usize,
+) -> Src {
+    let half = match v.swz[i] {
+        1 => 0,
+        2 => 1,
+        _ => lane,
+    };
+    let h: SSAValue = if half == 1 {
+        b.shr(x.into(), 16.into(), false)
+    } else {
+        x
+    };
+    let f = b.alloc_ssa(RegFile::GPR);
+    b.push_op(OpF2F {
+        dst: f.into(),
+        src: h.into(),
+        src_type: FloatType::F16,
+        dst_type: FloatType::F32,
+        ftz: false,
+        rnd_mode: FRndMode::NearestEven,
+        integer_rnd: false,
+    });
+    // Apply the modifiers with an exact FADD(-0, x): FMUL/FFMA on SM50 have
+    // no fabs and only one fneg
+    let mut s: Src = f.into();
+    if v.abs[i] {
+        s = s.fabs();
+    }
+    if v.neg[i] {
+        s = s.fneg();
+    }
+    if v.abs[i] || v.neg[i] {
+        b.fadd(Src::ZERO.fneg(), s).into()
+    } else {
+        s
+    }
+}
+
+fn f16v2_down(b: &mut TestShaderBuilder, f: SSAValue) -> SSAValue {
+    let h = b.alloc_ssa(RegFile::GPR);
+    b.push_op(OpF2F {
+        dst: h.into(),
+        src: f.into(),
+        src_type: FloatType::F32,
+        dst_type: FloatType::F16,
+        ftz: false,
+        rnd_mode: FRndMode::NearestEven,
+        integer_rnd: false,
+    });
+    h
+}
+
+fn f16_is_nan(h: u32) -> bool {
+    (h & 0x7c00) == 0x7c00 && (h & 0x3ff) != 0
+}
+
+fn f16v2_rand(a: &mut Acorn, small: bool) -> u32 {
+    let mut h = || -> u32 {
+        let sign = (a.get_bool() as u32) << 15;
+        let exp = if small {
+            12 + a.get_uint(4) as u32 % 6
+        } else {
+            match a.get_uint(4) {
+                0 => 0,                              // zero/denormal
+                1 => 31,                             // inf/nan
+                _ => 1 + a.get_uint(5) as u32 % 30,
+            }
+        };
+        let man = if small {
+            a.get_uint(4) as u32
+        } else {
+            a.get_uint(10) as u32
+        };
+        sign | (exp << 10) | man
+    };
+    h() | (h() << 16)
+}
+
+fn f16v2_check(name: &str, v: &F16v2Variant, data: &[[u32; 5]]) -> usize {
+    let mut bad = 0;
+    for d in data {
+        for lane in 0..2 {
+            let g = (d[3] >> (16 * lane)) & 0xffff;
+            let r = (d[4] >> (16 * lane)) & 0xffff;
+            if g != r && !(f16_is_nan(g) && f16_is_nan(r)) {
+                if bad < 3 {
+                    eprintln!(
+                        "{name} {v:?}: x={:#010x} y={:#010x} z={:#010x} \
+                         lane {lane}: got {g:#06x} expected {r:#06x}",
+                        d[0], d[1], d[2]
+                    );
+                }
+                bad += 1;
+            }
+        }
+    }
+    bad
+}
+
+fn f16v2_variants(nsrcs: usize, abs_ok: [bool; 3]) -> Vec<F16v2Variant> {
+    let base = F16v2Variant {
+        neg: [false; 3],
+        abs: [false; 3],
+        swz: [0; 3],
+        sat: false,
+    };
+    let mut vs = vec![base];
+    for i in 0..nsrcs {
+        let mut v = base;
+        v.neg[i] = true;
+        vs.push(v);
+        if abs_ok[i] {
+            let mut v = base;
+            v.abs[i] = true;
+            vs.push(v);
+            v.neg[i] = true;
+            vs.push(v);
+        }
+        for s in 1..3 {
+            let mut v = base;
+            v.swz[i] = s;
+            vs.push(v);
+        }
+    }
+    let mut v = base;
+    v.sat = true;
+    vs.push(v);
+    vs
+}
+
+fn f16v2_run_alu(op: &str) -> usize {
+    let run = RunSingleton::get();
+    let nsrcs = if op == "hfma2" { 3 } else { 2 };
+    let abs_ok = if op == "hfma2" {
+        [false; 3]
+    } else {
+        [true, true, false]
+    };
+    let mut total_bad = 0;
+    for v in f16v2_variants(nsrcs, abs_ok) {
+        let mut b = TestShaderBuilder::new(&run.sm);
+        let x = b.ld_test_data(0, MemType::B32)[0];
+        let y = b.ld_test_data(4, MemType::B32)[0];
+        let z = b.ld_test_data(8, MemType::B32)[0];
+        let ins = [x, y, z];
+
+        let dst = b.alloc_ssa(RegFile::GPR);
+        let ns: Vec<Src> = (0..3).map(|i| f16v2_native_src(ins[i], &v, i)).collect();
+        match op {
+            "hadd2" => {
+                b.push_op(OpHAdd2 {
+                    dst: dst.into(),
+                    srcs: [ns[0].clone(), ns[1].clone()],
+                    saturate: v.sat,
+                    ftz: false,
+                    f32: false,
+                });
+            }
+            "hmul2" => {
+                b.push_op(OpHMul2 {
+                    dst: dst.into(),
+                    srcs: [ns[0].clone(), ns[1].clone()],
+                    saturate: v.sat,
+                    ftz: false,
+                    dnz: false,
+                });
+            }
+            _ => {
+                b.push_op(OpHFma2 {
+                    dst: dst.into(),
+                    srcs: [ns[0].clone(), ns[1].clone(), ns[2].clone()],
+                    saturate: v.sat,
+                    ftz: false,
+                    dnz: false,
+                    f32: false,
+                });
+            }
+        }
+        b.st_test_data(12, MemType::B32, dst.into());
+
+        let mut lanes = Vec::new();
+        for lane in 0..2 {
+            let rs: Vec<Src> = (0..nsrcs)
+                .map(|i| f16v2_ref_src(&mut b, ins[i], &v, i, lane))
+                .collect();
+            let f = b.alloc_ssa(RegFile::GPR);
+            match op {
+                "hadd2" => {
+                    b.push_op(OpFAdd {
+                        dst: f.into(),
+                        srcs: [rs[0].clone(), rs[1].clone()],
+                        saturate: v.sat,
+                        rnd_mode: FRndMode::NearestEven,
+                        ftz: false,
+                    });
+                }
+                "hmul2" => {
+                    b.push_op(OpFMul {
+                        dst: f.into(),
+                        srcs: [rs[0].clone(), rs[1].clone()],
+                        saturate: v.sat,
+                        rnd_mode: FRndMode::NearestEven,
+                        ftz: false,
+                        dnz: false,
+                    });
+                }
+                _ => {
+                    b.push_op(OpFFma {
+                        dst: f.into(),
+                        srcs: [rs[0].clone(), rs[1].clone(), rs[2].clone()],
+                        saturate: v.sat,
+                        rnd_mode: FRndMode::NearestEven,
+                        ftz: false,
+                        dnz: false,
+                    });
+                }
+            }
+            lanes.push(f16v2_down(&mut b, f));
+        }
+        let packed = b.prmt(lanes[0].into(), lanes[1].into(), [0, 1, 4, 5]);
+        b.st_test_data(16, MemType::B32, packed.into());
+
+        let bin = b.compile();
+        let mut a = Acorn::new();
+        let small = op == "hfma2";
+        let mut data: Vec<[u32; 5]> = (0..256)
+            .map(|_| {
+                [
+                    f16v2_rand(&mut a, small),
+                    f16v2_rand(&mut a, small),
+                    f16v2_rand(&mut a, small),
+                    0,
+                    0,
+                ]
+            })
+            .collect();
+        run.run.run(&bin, &mut data).unwrap();
+        let bad = f16v2_check(op, &v, &data);
+        eprintln!("{op} {v:?}: {bad} mismatches");
+        total_bad += bad;
+    }
+    total_bad
+}
+
+#[test]
+fn test_sm50_f16v2_alu() {
+    let run = RunSingleton::get();
+    if !matches!(run.sm.sm(), 53 | 60 | 62) {
+        return;
+    }
+    let mut bad = 0;
+    for op in ["hadd2", "hmul2", "hfma2"] {
+        bad += f16v2_run_alu(op);
+    }
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn test_sm50_f16v2_setp() {
+    let run = RunSingleton::get();
+    if !matches!(run.sm.sm(), 53 | 60 | 62) {
+        return;
+    }
+    let mut total_bad = 0;
+    for cmp_op in [
+        FloatCmpOp::OrdEq,
+        FloatCmpOp::OrdNe,
+        FloatCmpOp::OrdLt,
+        FloatCmpOp::OrdLe,
+        FloatCmpOp::OrdGt,
+        FloatCmpOp::OrdGe,
+        FloatCmpOp::UnordEq,
+        FloatCmpOp::UnordNe,
+        FloatCmpOp::UnordLt,
+        FloatCmpOp::UnordGe,
+        FloatCmpOp::IsNum,
+        FloatCmpOp::IsNan,
+    ] {
+        for v in f16v2_variants(2, [true, true, false]) {
+            if v.sat {
+                continue;
+            }
+            let mut b = TestShaderBuilder::new(&run.sm);
+            let x = b.ld_test_data(0, MemType::B32)[0];
+            let y = b.ld_test_data(4, MemType::B32)[0];
+            let ins = [x, y];
+
+            let p0 = b.alloc_ssa(RegFile::Pred);
+            let p1 = b.alloc_ssa(RegFile::Pred);
+            b.push_op(OpHSetP2 {
+                dsts: [p0.into(), p1.into()],
+                set_op: PredSetOp::And,
+                cmp_op,
+                srcs: [
+                    f16v2_native_src(x, &v, 0),
+                    f16v2_native_src(y, &v, 1),
+                ],
+                accum: SrcRef::True.into(),
+                ftz: false,
+                horizontal: false,
+            });
+            let g0 = b.sel(p0.into(), 1.into(), 0.into());
+            let g1 = b.sel(p1.into(), 0x10000.into(), 0.into());
+            let g = b.lop2(LogicOp2::Or, g0.into(), g1.into());
+            b.st_test_data(12, MemType::B32, g.into());
+
+            let mut r = Vec::new();
+            for lane in 0..2 {
+                let a0 = f16v2_ref_src(&mut b, ins[0], &v, 0, lane);
+                let a1 = f16v2_ref_src(&mut b, ins[1], &v, 1, lane);
+                let p = b.fsetp(cmp_op, a0, a1);
+                r.push(b.sel(
+                    p.into(),
+                    (if lane == 0 { 1 } else { 0x10000 }).into(),
+                    0.into(),
+                ));
+            }
+            let rr = b.lop2(LogicOp2::Or, r[0].into(), r[1].into());
+            b.st_test_data(16, MemType::B32, rr.into());
+
+            let bin = b.compile();
+            let mut a = Acorn::new();
+            let mut data: Vec<[u32; 5]> = (0..256)
+                .map(|_| {
+                    let x = f16v2_rand(&mut a, false);
+                    // make equality likely
+                    let y = if a.get_bool() { x } else { f16v2_rand(&mut a, false) };
+                    [x, y, 0, 0, 0]
+                })
+                .collect();
+            run.run.run(&bin, &mut data).unwrap();
+            let mut bad = 0;
+            for d in &data {
+                if d[3] != d[4] {
+                    if bad < 3 {
+                        eprintln!(
+                            "hsetp2 {cmp_op} {v:?}: x={:#010x} y={:#010x} got {:#x} expected {:#x}",
+                            d[0], d[1], d[3], d[4]
+                        );
+                    }
+                    bad += 1;
+                }
+            }
+            eprintln!("hsetp2 {cmp_op} {v:?}: {bad} mismatches");
+            total_bad += bad;
+        }
+    }
+    assert_eq!(total_bad, 0);
+}
