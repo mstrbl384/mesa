@@ -4077,6 +4077,8 @@ pub struct OpXmad {
     pub mrg: bool,
     /// Add the carry of srcs[2].lo16 + product into bit 16 (CBCC)
     pub cbcc: bool,
+    /// Use srcs[2] >> 16 as the addend (CHI). Exclusive with cbcc.
+    pub chi: bool,
     /// Sign-extend the 16-bit sources
     pub signed: [bool; 2],
 }
@@ -4092,6 +4094,9 @@ impl DisplayOp for OpXmad {
         }
         if self.cbcc {
             write!(f, ".cbcc")?;
+        }
+        if self.chi {
+            write!(f, ".chi")?;
         }
         write!(
             f,

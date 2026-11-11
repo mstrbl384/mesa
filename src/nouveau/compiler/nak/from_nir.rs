@@ -729,6 +729,17 @@ impl<'a> ShaderFromNir<'a> {
         let mut srcs =
             |i: usize| -> Src { std::mem::take(&mut srcs_vec[i]).unwrap() };
 
+        // A 32-bit constant source as an immediate, so that builder
+        // helpers can pick constant-specific sequences (the SSA value
+        // from srcs() is only folded into an immediate later).
+        let imm32_src = |i: usize| -> Option<Src> {
+            let s = alu.get_src(i);
+            if s.bit_size() != 32 {
+                return None;
+            }
+            s.comp_as_uint(0).map(|v| Src::from(v as u32))
+        };
+
         // Restricts an F16v2 source to just x if the ALU op is single-component. This
         // must only be called for per-component sources (see nir_op_info::output_sizes
         // for more details).
@@ -1591,15 +1602,21 @@ impl<'a> ShaderFromNir<'a> {
             }
             nir_op_imul => {
                 assert!(alu.def.bit_size() == 32);
-                b.imul(srcs(0), srcs(1)).into()
+                let x = imm32_src(0).unwrap_or_else(|| srcs(0));
+                let y = imm32_src(1).unwrap_or_else(|| srcs(1));
+                b.imul(x, y).into()
             }
             nir_op_imul_2x32_64 | nir_op_umul_2x32_64 => {
                 let signed = alu.op == nir_op_imul_2x32_64;
-                b.imul_2x32_64(srcs(0), srcs(1), signed)
+                let x = imm32_src(0).unwrap_or_else(|| srcs(0));
+                let y = imm32_src(1).unwrap_or_else(|| srcs(1));
+                b.imul_2x32_64(x, y, signed)
             }
             nir_op_imul_high | nir_op_umul_high => {
                 let signed = alu.op == nir_op_imul_high;
-                let dst64 = b.imul_2x32_64(srcs(0), srcs(1), signed);
+                let x = imm32_src(0).unwrap_or_else(|| srcs(0));
+                let y = imm32_src(1).unwrap_or_else(|| srcs(1));
+                let dst64 = b.imul_2x32_64(x, y, signed);
                 dst64[1].into()
             }
             nir_op_ine => {

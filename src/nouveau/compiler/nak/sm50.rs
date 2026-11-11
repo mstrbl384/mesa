@@ -1508,6 +1508,15 @@ impl SM50Op for OpXmad {
         // does use b_hi: true with what can be an immediate srcs[1] --
         // caught by the encoder's own assert during testing, not by
         // inspection, so keep forcing GPR whenever b_hi is set.
+        // An immediate b only has 16 bits and no hi/lo selection, so fold
+        // the selection into the immediate itself.
+        if let SrcRef::Imm32(imm) = self.srcs[1].src_ref {
+            if self.srcs[1].is_unmodified() {
+                let half = if self.b_hi { imm >> 16 } else { imm & 0xffff };
+                self.srcs[1].src_ref = SrcRef::Imm32(half);
+                self.b_hi = false;
+            }
+        }
         if self.b_hi {
             b.copy_alu_src_if_not_reg(&mut self.srcs[1], GPR, SrcType::ALU);
         } else {
@@ -1550,6 +1559,9 @@ impl SM50Op for OpXmad {
         e.set_bit(37, self.mrg);
         e.set_bit(48, self.signed[0]);
         e.set_bit(49, self.signed[1]);
+        // C mode (bits 50..52): 0 = C32, 1 = CLO, 2 = CHI, 3 = CSFU, 4 = CBCC
+        assert!(!(self.cbcc && self.chi));
+        e.set_bit(51, self.chi);
         e.set_bit(52, self.cbcc);
         e.set_bit(53, self.a_hi);
     }
