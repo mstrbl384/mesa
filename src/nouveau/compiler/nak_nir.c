@@ -287,11 +287,15 @@ lower_bit_size_cb(const nir_instr *instr, void *data)
       case nir_op_ford:
       case nir_op_funord:
       case nir_op_fmul:
-      case nir_op_fmul_rtz:
       case nir_op_ffma:
+      case nir_op_fsat:
+         if (bit_size == 16 && (nak->sm == 53 || nak->sm >= 70))
+            return 0;
+         break;
+
+      case nir_op_fmul_rtz:
       case nir_op_ffmaz:
       case nir_op_fsign:
-      case nir_op_fsat:
       case nir_op_fceil:
       case nir_op_ffloor:
       case nir_op_fround_even:
