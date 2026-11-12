@@ -61,4 +61,8 @@ void nvk_cmd_pool_free_gart_mem_list(struct nvk_cmd_pool *pool,
                                      struct list_head *mem_list);
 void nvk_cmd_pool_free_qmd_list(struct nvk_cmd_pool *pool,
                                 struct list_head *mem_list);
+struct nvk_cmd_mem_cache;
+void nvk_cmd_mem_cache_init(struct nvk_cmd_mem_cache *cache);
+void nvk_cmd_mem_cache_finish(struct nvk_cmd_mem_cache *cache);
+
 #endif /* NVK_CMD_POOL_H */

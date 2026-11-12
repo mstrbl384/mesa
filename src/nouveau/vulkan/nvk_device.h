@@ -43,6 +43,14 @@ nvk_slm_area_get_mem_ref(struct nvk_slm_area *area,
                          uint32_t *bytes_per_warp_out,
                          uint32_t *bytes_per_mp_out);
 
+#define NVK_CMD_MEM_CACHE_MAX 32
+
+struct nvk_cmd_mem_cache {
+   simple_mtx_t mutex;
+   uint32_t count[2];
+   struct nvkmd_mem *mem[2][NVK_CMD_MEM_CACHE_MAX];
+};
+
 struct nvk_device {
    struct vk_device vk;
 
@@ -59,6 +67,7 @@ struct nvk_device {
    struct nvk_heap event_heap;
    struct nvk_heap qmd_heap;
    struct nvk_slm_area slm;
+   struct nvk_cmd_mem_cache cmd_mem_cache;
    struct nvkmd_mem *vab_memory;
 
    struct u_printf_ctx printf;

@@ -5,6 +5,7 @@
 #include "nvk_device.h"
 
 #include "nvk_cmd_buffer.h"
+#include "nvk_cmd_pool.h"
 #include "nvk_entrypoints.h"
 #include "nvk_instance.h"
 #include "nvk_physical_device.h"
@@ -257,6 +258,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (result != VK_SUCCESS)
          goto fail_init;
 
+      nvk_cmd_mem_cache_init(&dev->cmd_mem_cache);
+
       vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));
       dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
 
@@ -429,6 +432,8 @@ fail_zero_page:
 fail_upload:
    nvk_upload_queue_finish(dev, &dev->upload);
 fail_nvkmd:
+   if (dev->nvkmd)
+      nvk_cmd_mem_cache_finish(&dev->cmd_mem_cache);
    nvkmd_dev_destroy(dev->nvkmd);
 fail_init:
    vk_device_finish(&dev->vk);
@@ -470,6 +475,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       /* Idle the upload queue before we tear down heaps */
       nvk_upload_queue_sync(dev, &dev->upload);
 
+      nvk_cmd_mem_cache_finish(&dev->cmd_mem_cache);
       nvk_slm_area_finish(&dev->slm);
       if (pdev->info.cls_eng3d < MAXWELL_B)
          nvk_heap_finish(dev, &dev->qmd_heap);

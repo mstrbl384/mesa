@@ -9,6 +9,56 @@
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
 
+void
+nvk_cmd_mem_cache_init(struct nvk_cmd_mem_cache *cache)
+{
+   simple_mtx_init(&cache->mutex, mtx_plain);
+   cache->count[0] = cache->count[1] = 0;
+}
+
+void
+nvk_cmd_mem_cache_finish(struct nvk_cmd_mem_cache *cache)
+{
+   for (unsigned g = 0; g < 2; g++) {
+      for (uint32_t i = 0; i < cache->count[g]; i++)
+         nvkmd_mem_unref(cache->mem[g][i]);
+      cache->count[g] = 0;
+   }
+   simple_mtx_destroy(&cache->mutex);
+}
+
+static struct nvkmd_mem *
+nvk_cmd_mem_cache_get(struct nvk_device *dev, bool gart)
+{
+   struct nvk_cmd_mem_cache *cache = &dev->cmd_mem_cache;
+   struct nvkmd_mem *mem = NULL;
+
+   simple_mtx_lock(&cache->mutex);
+   if (cache->count[gart] > 0)
+      mem = cache->mem[gart][--cache->count[gart]];
+   simple_mtx_unlock(&cache->mutex);
+
+   return mem;
+}
+
+/* Takes the reference. Returns false if the cache is full. */
+static bool
+nvk_cmd_mem_cache_put(struct nvk_device *dev, bool gart,
+                      struct nvkmd_mem *mem)
+{
+   struct nvk_cmd_mem_cache *cache = &dev->cmd_mem_cache;
+   bool stored = false;
+
+   simple_mtx_lock(&cache->mutex);
+   if (cache->count[gart] < NVK_CMD_MEM_CACHE_MAX) {
+      cache->mem[gart][cache->count[gart]++] = mem;
+      stored = true;
+   }
+   simple_mtx_unlock(&cache->mutex);
+
+   return stored;
+}
+
 static VkResult
 nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_mem **mem_out)
 {
@@ -20,6 +70,12 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (mem == NULL)
       return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   mem->mem = nvk_cmd_mem_cache_get(dev, force_gart);
+   if (mem->mem != NULL) {
+      *mem_out = mem;
+      return VK_SUCCESS;
+   }
 
    const uint32_t flags = force_gart ? NVKMD_MEM_GART
                                      : NVKMD_MEM_LOCAL;
@@ -38,9 +94,12 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
 }
 
 static void
-nvk_cmd_mem_destroy(struct nvk_cmd_pool *pool, struct nvk_cmd_mem *mem)
+nvk_cmd_mem_destroy(struct nvk_cmd_pool *pool, struct nvk_cmd_mem *mem,
+                    bool gart, bool recycle)
 {
-   nvkmd_mem_unref(mem->mem);
+   if (!recycle ||
+       !nvk_cmd_mem_cache_put(nvk_cmd_pool_device(pool), gart, mem->mem))
+      nvkmd_mem_unref(mem->mem);
    vk_free(&pool->vk.alloc, mem);
 }
 
@@ -108,15 +167,15 @@ nvk_CreateCommandPool(VkDevice _device,
 }
 
 static void
-nvk_cmd_pool_destroy_mem(struct nvk_cmd_pool *pool)
+nvk_cmd_pool_destroy_mem(struct nvk_cmd_pool *pool, bool recycle)
 {
    list_for_each_entry_safe(struct nvk_cmd_mem, mem, &pool->free_mem, link)
-      nvk_cmd_mem_destroy(pool, mem);
+      nvk_cmd_mem_destroy(pool, mem, false, recycle);
 
    list_inithead(&pool->free_mem);
 
    list_for_each_entry_safe(struct nvk_cmd_mem, mem, &pool->free_gart_mem, link)
-      nvk_cmd_mem_destroy(pool, mem);
+      nvk_cmd_mem_destroy(pool, mem, true, recycle);
 
    list_inithead(&pool->free_gart_mem);
 
@@ -208,7 +267,7 @@ nvk_DestroyCommandPool(VkDevice _device,
       return;
 
    vk_command_pool_finish(&pool->vk);
-   nvk_cmd_pool_destroy_mem(pool);
+   nvk_cmd_pool_destroy_mem(pool, true);
    vk_free2(&device->vk.alloc, pAllocator, pool);
 }
 
@@ -220,5 +279,5 @@ nvk_TrimCommandPool(VkDevice device,
    VK_FROM_HANDLE(nvk_cmd_pool, pool, commandPool);
 
    vk_command_pool_trim(&pool->vk, flags);
-   nvk_cmd_pool_destroy_mem(pool);
+   nvk_cmd_pool_destroy_mem(pool, false);
 }
