@@ -419,6 +419,14 @@ impl<'a> ShaderFromNir<'a> {
             .or_insert_with(|| self.label_alloc.alloc())
     }
 
+    fn if_needs_crs(&self, ni: &nir_if) -> bool {
+        self.sm.sm() < 50 || ni.condition.as_def().divergent
+    }
+
+    fn loop_needs_crs(&self, nl: &nir_loop) -> bool {
+        self.sm.sm() < 50 || nl.divergent_break || nl.divergent_continue
+    }
+
     fn push_crs(&mut self, target: &nir_block, sync_type: SyncType) {
         self.sync_blocks.insert(target.index);
         self.crs.push((target.index, sync_type));
@@ -4403,7 +4411,10 @@ impl<'a> ShaderFromNir<'a> {
 
         if self.sm.sm() < 70
             && nb.cf_node.prev().is_none()
-            && nb.parent().as_loop().is_some()
+            && nb
+                .parent()
+                .as_loop()
+                .is_some_and(|nl| self.loop_needs_crs(nl))
         {
             b.push_op(OpPCnt {
                 target: self.get_block_label(nb),
@@ -4463,17 +4474,21 @@ impl<'a> ShaderFromNir<'a> {
 
         if self.sm.sm() < 70 {
             if let Some(ni) = nb.following_if() {
-                let fb = ni.following_block();
-                b.push_op(OpSSy {
-                    target: self.get_block_label(fb),
-                });
-                self.push_crs(fb, SyncType::Sync);
+                if self.if_needs_crs(ni) {
+                    let fb = ni.following_block();
+                    b.push_op(OpSSy {
+                        target: self.get_block_label(fb),
+                    });
+                    self.push_crs(fb, SyncType::Sync);
+                }
             } else if let Some(nl) = nb.following_loop() {
-                let fb = nl.following_block();
-                b.push_op(OpPBk {
-                    target: self.get_block_label(fb),
-                });
-                self.push_crs(fb, SyncType::Brk);
+                if self.loop_needs_crs(nl) {
+                    let fb = nl.following_block();
+                    b.push_op(OpPBk {
+                        target: self.get_block_label(fb),
+                    });
+                    self.push_crs(fb, SyncType::Brk);
+                }
             }
         }
 
@@ -4593,7 +4608,7 @@ impl<'a> ShaderFromNir<'a> {
         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_then_list());
         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_else_list());
 
-        if self.sm.sm() < 70 {
+        if self.sm.sm() < 70 && self.if_needs_crs(ni) {
             let next_block = ni.cf_node.next().unwrap().as_block().unwrap();
             self.pop_crs(next_block, SyncType::Sync);
         }
@@ -4607,7 +4622,7 @@ impl<'a> ShaderFromNir<'a> {
     ) {
         self.parse_cf_list(ssa_alloc, phi_map, nl.iter_body());
 
-        if self.sm.sm() < 70 {
+        if self.sm.sm() < 70 && self.loop_needs_crs(nl) {
             let header = nl.iter_body().next().unwrap().as_block().unwrap();
             self.pop_crs(header, SyncType::Cont);
             let next_block = nl.cf_node.next().unwrap().as_block().unwrap();

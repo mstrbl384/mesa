@@ -542,6 +542,9 @@ fn nak_compile_shader_internal(
         pass!(s, opt_jump_thread);
     } else {
         pass!(s, opt_crs);
+        if s.sm.sm() >= 50 {
+            pass!(s, opt_jump_thread);
+        }
     }
 
     s.remove_annotations();

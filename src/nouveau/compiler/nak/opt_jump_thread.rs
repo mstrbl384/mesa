@@ -73,7 +73,14 @@ fn jump_thread(func: &mut Function) -> bool {
         let block_label = func.blocks[i].label;
         match &func.blocks[i].instrs[..] {
             [instr] => {
-                if instr.is_branch_always_taken() {
+                // Only plain branches and exits can be cloned into
+                // predecessors (SM50 sync/brk/cont manipulate the CRS).
+                let plain = match &instr.op {
+                    Op::Bra(bra) => bra.cond.is_true(),
+                    Op::Exit(_) => true,
+                    _ => false,
+                };
+                if plain && instr.is_branch_always_taken() {
                     // Upholds invariant 2 because we updated the branch above
                     replacements.insert(block_label, clone_branch(&instr.op));
                 }
@@ -127,6 +134,12 @@ fn rewrite_cfg(func: &mut Function) {
                     builder.add_edge(block.label, bra.target);
                 }
                 Op::Exit(_) => (),
+                // SM50 CRS-based control flow
+                Op::Sync(OpSync { target })
+                | Op::Brk(OpBrk { target })
+                | Op::Cont(OpCont { target }) => {
+                    builder.add_edge(block.label, *target);
+                }
                 _ => unreachable!(),
             };
         }
