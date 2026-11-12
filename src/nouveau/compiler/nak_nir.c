@@ -1844,6 +1844,15 @@ nak_postprocess_nir(nir_shader *nir,
       }
    } while (progress);
 
+   /* Hoist loop-invariant work (descriptor loads, bounds for robust
+    * accesses, constants) out of loops. nir_opt_gcm doesn't move
+    * intrinsics, so this is otherwise redone on every iteration.
+    */
+   if (OPT(nir, nir_opt_licm, NULL)) {
+      OPT(nir, nir_opt_cse);
+      OPT(nir, nir_opt_dce);
+   }
+
    OPT(nir, nir_opt_move, nir_move_comparisons | nir_move_load_ubo);
 
    if (nak->sm < 70) {
