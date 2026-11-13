@@ -10,7 +10,7 @@ use mesa_util::bitview::*;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 
-pub fn instr_latency(_sm: u8, op: &Op, dst_idx: usize) -> u32 {
+pub fn instr_latency(sm: u8, op: &Op, dst_idx: usize) -> u32 {
     let file = match &op.dsts_as_slice()[dst_idx] {
         Dst::None => return 0,
         Dst::SSA(vec) => vec.file(),
@@ -23,9 +23,9 @@ pub fn instr_latency(_sm: u8, op: &Op, dst_idx: usize) -> u32 {
             | Op::DFma(_)
             | Op::DMnMx(_)
             | Op::DMul(_)
-            | Op::DSetP(_)
-            // Half-precision float ALU
-            | Op::HAdd2(_)
+            | Op::DSetP(_) => (13, 14),
+            Op::HAdd2(_) | Op::HFma2(_) | Op::HMul2(_) if sm == 53 => (6, 14),
+            Op::HAdd2(_)
             | Op::HFma2(_)
             | Op::HMul2(_)
             | Op::HSet2(_)

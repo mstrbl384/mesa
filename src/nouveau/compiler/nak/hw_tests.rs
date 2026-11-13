@@ -3460,3 +3460,113 @@ fn test_sm50_f16v2_setp() {
     }
     assert_eq!(total_bad, 0);
 }
+
+/// Small integer (|n| < 2048) to IEEE half bits.
+fn small_int_to_f16_bits(n: i32) -> u16 {
+    if n == 0 {
+        return 0;
+    }
+    let sign: u16 = if n < 0 { 0x8000 } else { 0 };
+    let m = n.unsigned_abs();
+    let e = 31 - m.leading_zeros(); // floor(log2)
+    let frac = (m << (10 - e)) & 0x3ff;
+    sign | (((e + 15) as u16) << 10) | frac as u16
+}
+
+#[test]
+fn test_sm53_f16v2_latency() {
+    // A chain of dependent packed-fp16 ops. If the scheduler gives them less
+    // delay than the hardware needs, a consumer reads the stale register and
+    // the result differs from the reference value.
+    let run = RunSingleton::get();
+    if run.sm.sm() != 53 {
+        return;
+    }
+    const ROUNDS: usize = 8;
+    let mut b = TestShaderBuilder::new(&run.sm);
+    let x = b.ld_test_data(0, MemType::B32)[0];
+    let one = b.ld_test_data(4, MemType::B32)[0];
+    let neg1 = b.ld_test_data(8, MemType::B32)[0];
+    let mut v: SSAValue = x;
+    for _ in 0..ROUNDS {
+        let t0 = b.alloc_ssa(RegFile::GPR);
+        b.push_op(OpHFma2 {
+            dst: t0.into(),
+            srcs: [v.into(), one.into(), one.into()],
+            saturate: false,
+            ftz: false,
+            dnz: false,
+            f32: false,
+        });
+        let t1 = b.alloc_ssa(RegFile::GPR);
+        b.push_op(OpHAdd2 {
+            dst: t1.into(),
+            srcs: [t0.into(), one.into()],
+            saturate: false,
+            ftz: false,
+            f32: false,
+        });
+        let t2 = b.alloc_ssa(RegFile::GPR);
+        b.push_op(OpHMul2 {
+            dst: t2.into(),
+            srcs: [t1.into(), neg1.into()],
+            saturate: false,
+            ftz: false,
+            dnz: false,
+        });
+        v = t2;
+    }
+    // Also an integer consumer right after the last fp16 op.
+    let w = b.lop2(LogicOp2::Xor, v.into(), 0x5a5a5a5a.into());
+    b.st_test_data(12, MemType::B32, w.into());
+
+    let bin = b.compile();
+    let one_h = 0x3c00u32;
+    let neg1_h = 0xbc00u32;
+    let mut a = Acorn::new();
+    let lanes: Vec<(i32, i32)> = (0..256)
+        .map(|_| {
+            (
+                (a.get_u32() % 41) as i32 - 20,
+                (a.get_u32() % 41) as i32 - 20,
+            )
+        })
+        .collect();
+    let mut data: Vec<[u32; 4]> = lanes
+        .iter()
+        .map(|&(l0, l1)| {
+            let xv = small_int_to_f16_bits(l0) as u32
+                | ((small_int_to_f16_bits(l1) as u32) << 16);
+            [xv, one_h | (one_h << 16), neg1_h | (neg1_h << 16), 0]
+        })
+        .collect();
+    run.run.run(&bin, &mut data).unwrap();
+
+    let model = |mut n: i32| {
+        for _ in 0..ROUNDS {
+            n = -((n + 1) + 1);
+        }
+        n
+    };
+    let mut bad = 0;
+    for (d, &(l0, l1)) in data.iter().zip(lanes.iter()) {
+        // The last op is a multiply by -1, so a zero result is -0.
+        let h = |n: i32| {
+            let m = model(n);
+            if m == 0 { 0x8000u32 } else { small_int_to_f16_bits(m) as u32 }
+        };
+        let exp = (h(l0) | (h(l1) << 16)) ^ 0x5a5a5a5a;
+        if d[3] != exp {
+            if bad < 3 {
+                eprintln!(
+                    "f16 latency chain: x=({l0},{l1}) got {:#010x} expected {:#010x}",
+                    d[3] ^ 0x5a5a5a5a,
+                    exp ^ 0x5a5a5a5a
+                );
+            }
+            bad += 1;
+        }
+    }
+    eprintln!("f16 latency chain: {bad} mismatches");
+    assert_eq!(bad, 0);
+}
