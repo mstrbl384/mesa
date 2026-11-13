@@ -5967,6 +5967,11 @@ bool nir_lower_explicit_io(nir_shader *shader,
                            nir_variable_mode modes,
                            nir_address_format);
 
+bool nir_lower_explicit_io_with_vector_bounds(nir_shader *shader,
+                                              nir_variable_mode modes,
+                                              nir_address_format addr_format,
+                                              unsigned max_vector_bytes);
+
 bool nir_convert_address_format(nir_shader *shader, nir_variable_mode modes,
                                 nir_address_format from, nir_address_format to);
 nir_def *nir_build_convert_address_format(nir_builder *b, nir_def *addr,

@@ -1047,8 +1047,7 @@ build_explicit_io_store(nir_builder *b, nir_intrinsic_instr *intrin,
 
    if (addr_format_needs_bounds_check(addr_format)) {
       /* TODO: Better handle block_intel. */
-      assert(store->num_components == 1);
-      const unsigned store_size = value->bit_size / 8;
+      const unsigned store_size = value->bit_size / 8 * store->num_components;
       nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, store_size));
 
       nir_builder_instr_insert(b, &store->instr);
@@ -1434,11 +1433,10 @@ build_addr(nir_builder *b, nir_intrinsic_instr *intrin, nir_def *base_addr,
    return addr;
 }
 
-void
-nir_lower_explicit_io_instr(nir_builder *b,
-                            nir_intrinsic_instr *intrin,
-                            nir_def *base_addr,
-                            nir_address_format addr_format)
+static void
+lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
+                       nir_def *base_addr, nir_address_format addr_format,
+                       unsigned max_vector_bytes)
 {
    b->cursor = nir_after_instr(&intrin->instr);
 
@@ -1474,27 +1472,20 @@ nir_lower_explicit_io_instr(nir_builder *b,
       align_offset = 0;
    }
 
-   /* In order for bounds checking to be correct as per the Vulkan spec,
-    * we need to check at the individual component granularity.  Prior to
-    * robustness2, we're technically allowed to be sloppy by 16B.  Even with
-    * robustness2, UBO loads are allowed to have a granularity as high as 256B
-    * depending on hardware limits.  However, we have none of that information
-    * here.  Short of adding new address formats, the easiest way to do that
-    * is to just split any loads and stores into individual components here.
-    *
-    * TODO: At some point in the future we may want to add more ops similar to
-    * nir_intrinsic_load_global_(constant_)bounded and make bouds checking the
-    * back-end's problem.  Another option would be to somehow plumb more of
-    * that information through to nir_lower_explicit_io.  For now, however,
-    * scalarizing is at least correct.
-    */
-   bool scalarize = vec_stride > scalar_size ||
-                    addr_format_needs_bounds_check(addr_format);
+   const bool bounded = addr_format_needs_bounds_check(addr_format);
+   const unsigned vec_size = intrin->num_components * scalar_size;
+   const bool vector_bounds =
+      bounded && intrin->num_components > 1 && vec_size <= max_vector_bytes &&
+      util_is_power_of_two_nonzero(vec_size) && align_mul >= vec_size &&
+      align_offset % vec_size == 0;
+   const bool strided = vec_stride > scalar_size;
 
    switch (intrin->intrinsic) {
    case nir_intrinsic_load_deref: {
+      const bool vector_load = vector_bounds && intrin->def.bit_size != 1 &&
+                               b->shader->options->has_load_global_bounded;
       nir_def *value;
-      if (scalarize) {
+      if (strided || (bounded && !vector_load)) {
          nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {
             NULL,
          };
@@ -1526,7 +1517,9 @@ nir_lower_explicit_io_instr(nir_builder *b,
    case nir_intrinsic_store_deref: {
       nir_def *value = intrin->src[1].ssa;
       nir_component_mask_t write_mask = nir_intrinsic_write_mask(intrin);
-      if (scalarize) {
+      const bool vector_store = vector_bounds && value->bit_size != 1 &&
+                                write_mask == BITFIELD_MASK(intrin->num_components);
+      if (strided || (bounded && !vector_store)) {
          for (unsigned i = 0; i < intrin->num_components; i++) {
             if (!(write_mask & (1 << i)))
                continue;
@@ -1724,11 +1717,11 @@ lower_explicit_io_deref(nir_builder *b, nir_deref_instr *deref,
    nir_def_rewrite_uses(&deref->def, addr);
 }
 
-static void
-lower_explicit_io_access(nir_builder *b, nir_intrinsic_instr *intrin,
-                         nir_address_format addr_format)
+void
+nir_lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
+                           nir_def *addr, nir_address_format addr_format)
 {
-   nir_lower_explicit_io_instr(b, intrin, intrin->src[0].ssa, addr_format);
+   lower_explicit_io_instr(b, intrin, addr, addr_format, 0);
 }
 
 static void
@@ -1802,7 +1795,8 @@ lower_explicit_io_mode_check(nir_builder *b, nir_intrinsic_instr *intrin,
 
 static bool
 nir_lower_explicit_io_impl(nir_function_impl *impl, nir_variable_mode modes,
-                           nir_address_format addr_format)
+                           nir_address_format addr_format,
+                           unsigned max_vector_bytes)
 {
    bool progress = false;
 
@@ -1837,7 +1831,8 @@ nir_lower_explicit_io_impl(nir_function_impl *impl, nir_variable_mode modes,
             case nir_intrinsic_deref_buffer_address: {
                nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
                if (nir_deref_mode_is_in_set(deref, modes)) {
-                  lower_explicit_io_access(&b, intrin, addr_format);
+                  lower_explicit_io_instr(&b, intrin, intrin->src[0].ssa,
+                                          addr_format, max_vector_bytes);
                   progress = true;
                }
                break;
@@ -1939,19 +1934,34 @@ nir_lower_explicit_io_impl(nir_function_impl *impl, nir_variable_mode modes,
  * embedded enum.  If nir_lower_explicit_io is called on any shader that
  * contains generic pointers, it must either be used on all of the generic
  * modes or none.
+ *
+ * When max_vector_bytes is nonzero, aligned buffer vectors up to that
+ * width may share a bounds check. The caller must allow whole-vector
+ * bounds behavior and provide a buffer base alignment of at least
+ * max_vector_bytes.
  */
 bool
-nir_lower_explicit_io(nir_shader *shader, nir_variable_mode modes,
-                      nir_address_format addr_format)
+nir_lower_explicit_io_with_vector_bounds(nir_shader *shader,
+                                        nir_variable_mode modes,
+                                        nir_address_format addr_format,
+                                        unsigned max_vector_bytes)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl && nir_lower_explicit_io_impl(impl, modes, addr_format))
-         progress = true;
+      progress |= nir_lower_explicit_io_impl(impl, modes, addr_format,
+                                              max_vector_bytes);
    }
 
    return progress;
+}
+
+bool
+nir_lower_explicit_io(nir_shader *shader, nir_variable_mode modes,
+                     nir_address_format addr_format)
+{
+   return nir_lower_explicit_io_with_vector_bounds(shader, modes,
+                                                   addr_format, 0);
 }
 
 static bool
