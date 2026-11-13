@@ -9041,6 +9041,11 @@ impl Instr {
         matches!(&self.op, Op::Bar(_) | Op::BSync(_) | Op::Nanosleep(_))
     }
 
+    pub fn emits_deferred_barrier(&self) -> bool {
+        matches!(&self.op, Op::MemBar(op)
+            if matches!(op.scope, MemScope::GPU | MemScope::System))
+    }
+
     fn fmt_pred(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.pred.is_true() {
             write!(f, "@{} ", self.pred)?;

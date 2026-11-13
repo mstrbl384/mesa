@@ -1052,7 +1052,13 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
         .unwrap_or(0);
 
     let max_instr_delay = sm.max_instr_delay();
+    let sm50 = (50..70).contains(&sm.sm());
     f.map_instrs(|mut instr, _| {
+        let needs_barrier_nop = if sm50 {
+            instr.emits_deferred_barrier()
+        } else {
+            sm.exec_latency(&instr.op) > 1
+        };
         if instr.deps.delay > max_instr_delay {
             let mut delay = instr.deps.delay - max_instr_delay;
             instr.deps.set_delay(max_instr_delay);
@@ -1067,11 +1073,7 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
         } else if matches!(instr.op, Op::SrcBar(_)) {
             instr.op = Op::Nop(OpNop { label: None });
             [instr].into()
-        } else if sm.exec_latency(&instr.op) > 1 {
-            // It's unclear exactly why but the blob inserts a Nop with a delay
-            // of 2 after every instruction which has an exec latency.  Perhaps
-            // it has something to do with .yld?  In any case, the extra 2
-            // cycles aren't worth the chance of weird bugs.
+        } else if needs_barrier_nop {
             let mut nop = Instr::new(OpNop { label: None });
             nop.deps.set_delay(2);
             [instr, nop].into()
