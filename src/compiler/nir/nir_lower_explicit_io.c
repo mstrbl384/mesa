@@ -884,7 +884,8 @@ build_explicit_io_store(nir_builder *b, nir_intrinsic_instr *intrin,
                         nir_io_offset addr_shift, nir_address_format addr_format,
                         nir_variable_mode modes,
                         uint32_t align_mul, uint32_t align_offset,
-                        nir_def *value, nir_component_mask_t write_mask)
+                        nir_def *value, nir_component_mask_t write_mask,
+                        bool check_bounds)
 {
    modes = canonicalize_generic_modes(modes);
    nir_def *addr = addr_shift.def;
@@ -894,19 +895,19 @@ build_explicit_io_store(nir_builder *b, nir_intrinsic_instr *intrin,
          build_explicit_io_store(b, intrin, addr_shift, addr_format,
                                  nir_var_mem_global,
                                  align_mul, align_offset,
-                                 value, write_mask);
+                                 value, write_mask, check_bounds);
       } else if (modes & nir_var_function_temp) {
          nir_push_if(b, build_runtime_addr_mode_check(b, addr, addr_format,
                                                       nir_var_function_temp));
          build_explicit_io_store(b, intrin, addr_shift, addr_format,
                                  nir_var_function_temp,
                                  align_mul, align_offset,
-                                 value, write_mask);
+                                 value, write_mask, check_bounds);
          nir_push_else(b, NULL);
          build_explicit_io_store(b, intrin, addr_shift, addr_format,
                                  modes & ~nir_var_function_temp,
                                  align_mul, align_offset,
-                                 value, write_mask);
+                                 value, write_mask, check_bounds);
          nir_pop_if(b, NULL);
       } else {
          nir_push_if(b, build_runtime_addr_mode_check(b, addr, addr_format,
@@ -915,13 +916,13 @@ build_explicit_io_store(nir_builder *b, nir_intrinsic_instr *intrin,
          build_explicit_io_store(b, intrin, addr_shift, addr_format,
                                  nir_var_mem_shared,
                                  align_mul, align_offset,
-                                 value, write_mask);
+                                 value, write_mask, check_bounds);
          nir_push_else(b, NULL);
          assert(modes & nir_var_mem_global);
          build_explicit_io_store(b, intrin, addr_shift, addr_format,
                                  nir_var_mem_global,
                                  align_mul, align_offset,
-                                 value, write_mask);
+                                 value, write_mask, check_bounds);
          nir_pop_if(b, NULL);
       }
       return;
@@ -1045,7 +1046,7 @@ build_explicit_io_store(nir_builder *b, nir_intrinsic_instr *intrin,
 
    assert(value->bit_size % 8 == 0);
 
-   if (addr_format_needs_bounds_check(addr_format)) {
+   if (check_bounds && addr_format_needs_bounds_check(addr_format)) {
       /* TODO: Better handle block_intel. */
       const unsigned store_size = value->bit_size / 8 * store->num_components;
       nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, store_size));
@@ -1482,6 +1483,32 @@ build_component_bounded_vector_load(nir_builder *b, nir_intrinsic_instr *intrin,
    return nir_vec(b, comps, num_components);
 }
 
+/* Stores each written component of a vector on its own, with its own
+ * bounds check when the address format needs one.
+ */
+static void
+build_component_stores(nir_builder *b, nir_intrinsic_instr *intrin,
+                       nir_def *base_addr, nir_address_format addr_format,
+                       nir_variable_mode modes,
+                       uint32_t align_mul, uint32_t align_offset,
+                       unsigned vec_stride, nir_def *value,
+                       nir_component_mask_t write_mask)
+{
+   for (unsigned i = 0; i < intrin->num_components; i++) {
+      if (!(write_mask & (1 << i)))
+         continue;
+
+      unsigned comp_offset = i * vec_stride;
+      nir_io_offset comp_addr =
+         build_addr(b, intrin, base_addr, addr_format, comp_offset,
+                    align_mul, align_offset);
+      build_explicit_io_store(b, intrin, comp_addr, addr_format, modes,
+                              align_mul,
+                              (align_offset + comp_offset) % align_mul,
+                              nir_channel(b, value, i), 1, true);
+   }
+}
+
 static void
 lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
                        nir_def *base_addr, nir_address_format addr_format,
@@ -1573,29 +1600,34 @@ lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_store_deref: {
       nir_def *value = intrin->src[1].ssa;
       nir_component_mask_t write_mask = nir_intrinsic_write_mask(intrin);
-      const bool vector_store = vector_bounds && !component_bounds &&
-                                value->bit_size != 1 &&
+      const bool vector_store = vector_bounds && value->bit_size != 1 &&
                                 write_mask == BITFIELD_MASK(intrin->num_components);
       if (strided || (bounded && !vector_store)) {
-         for (unsigned i = 0; i < intrin->num_components; i++) {
-            if (!(write_mask & (1 << i)))
-               continue;
-
-            unsigned comp_offset = i * vec_stride;
-            nir_io_offset comp_addr =
-               build_addr(b, intrin, base_addr, addr_format, comp_offset,
-                          align_mul, align_offset);
-            build_explicit_io_store(b, intrin, comp_addr, addr_format,
-                                    deref->modes, align_mul,
-                                    (align_offset + comp_offset) % align_mul,
-                                    nir_channel(b, value, i), 1);
-         }
+         build_component_stores(b, intrin, base_addr, addr_format,
+                                deref->modes, align_mul, align_offset,
+                                vec_stride, value, write_mask);
+      } else if (bounded && component_bounds) {
+         /* Out-of-bounds components must be discarded one by one, but a
+          * vector that is entirely in bounds can be written at once.
+          */
+         nir_io_offset addr = build_addr(b, intrin, base_addr, addr_format, 0,
+                                         align_mul, align_offset);
+         assert(addr.shift == 0);
+         nir_push_if(b, addr_is_in_bounds(b, addr.def, addr_format, vec_size));
+         build_explicit_io_store(b, intrin, addr, addr_format,
+                                 deref->modes, align_mul, align_offset,
+                                 value, write_mask, false);
+         nir_push_else(b, NULL);
+         build_component_stores(b, intrin, base_addr, addr_format,
+                                deref->modes, align_mul, align_offset,
+                                vec_stride, value, write_mask);
+         nir_pop_if(b, NULL);
       } else {
          nir_io_offset addr = build_addr(b, intrin, base_addr, addr_format, 0,
                                          align_mul, align_offset);
          build_explicit_io_store(b, intrin, addr, addr_format,
                                  deref->modes, align_mul, align_offset,
-                                 value, write_mask);
+                                 value, write_mask, true);
       }
       break;
    }
@@ -1621,7 +1653,7 @@ lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
       const nir_component_mask_t write_mask = 0;
       build_explicit_io_store(b, intrin, addr, addr_format,
                               deref->modes, align_mul, align_offset,
-                              value, write_mask);
+                              value, write_mask, true);
       break;
    }
 
@@ -1997,9 +2029,10 @@ nir_lower_explicit_io_impl(nir_function_impl *impl, nir_variable_mode modes,
  * width may share a bounds check. The caller must provide a buffer base
  * alignment of at least max_vector_bytes. Without component_bounds, the
  * caller must also allow whole-vector bounds behavior. With
- * component_bounds, only loads are vectorized and each component of the
- * result is still checked on its own, which keeps per-component bounds
- * behavior.
+ * component_bounds, per-component bounds behavior is kept: each component
+ * of a vector load is still checked on its own, and a vector store is
+ * written at once only when all of it is in bounds, with one store per
+ * component otherwise.
  */
 bool
 nir_lower_explicit_io_with_vector_bounds(nir_shader *shader,

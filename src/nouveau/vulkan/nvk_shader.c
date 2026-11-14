@@ -474,7 +474,8 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
    /* Core robustBufferAccess allows a whole-vector bounds check.
     * robustBufferAccess2 needs per-component results, which a single vector
     * load still provides as long as the components are checked one by one
-    * afterwards.
+    * afterwards, and a single vector store provides when the whole vector
+    * is in bounds.
     */
    const bool sm50 = pdev->info.sm >= 50 && pdev->info.sm < 70;
    unsigned ssbo_vector_bytes = 0;
