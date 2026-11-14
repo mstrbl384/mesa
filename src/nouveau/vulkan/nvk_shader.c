@@ -471,20 +471,39 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+   /* Core robustBufferAccess allows a whole-vector bounds check.
+    * robustBufferAccess2 needs per-component results, which a single vector
+    * load still provides as long as the components are checked one by one
+    * afterwards.
+    */
    const bool sm50 = pdev->info.sm >= 50 && pdev->info.sm < 70;
    unsigned ssbo_vector_bytes = 0;
    unsigned ubo_vector_bytes = 0;
-   if (sm50 && rs->storage_buffers ==
-       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT)
+   bool ssbo_component_bounds = false;
+   bool ubo_component_bounds = false;
+   if (sm50 && (rs->storage_buffers ==
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT ||
+                rs->storage_buffers ==
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)) {
       ssbo_vector_bytes = nvk_min_ssbo_alignment(nvk_physical_device_instance(pdev));
-   if (sm50 && rs->uniform_buffers ==
-       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT)
+      ssbo_component_bounds = rs->storage_buffers ==
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+   }
+   if (sm50 && (rs->uniform_buffers ==
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT ||
+                rs->uniform_buffers ==
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)) {
       ubo_vector_bytes = MIN2(nvk_min_cbuf_alignment(&pdev->info), 16);
+      ubo_component_bounds = rs->uniform_buffers ==
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+   }
 
    NIR_PASS(_, nir, nir_lower_explicit_io_with_vector_bounds, nir_var_mem_ssbo,
-            nvk_ssbo_addr_format(pdev, rs), ssbo_vector_bytes);
+            nvk_ssbo_addr_format(pdev, rs), ssbo_vector_bytes,
+            ssbo_component_bounds);
    NIR_PASS(_, nir, nir_lower_explicit_io_with_vector_bounds, nir_var_mem_ubo,
-            nvk_ubo_addr_format(pdev, rs), ubo_vector_bytes);
+            nvk_ubo_addr_format(pdev, rs), ubo_vector_bytes,
+            ubo_component_bounds);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             lower_load_intrinsic, nir_metadata_none, pdev);
 

@@ -1433,10 +1433,59 @@ build_addr(nir_builder *b, nir_intrinsic_instr *intrin, nir_def *base_addr,
    return addr;
 }
 
+/* Loads a bounds-checked vector with a single load that is checked against
+ * its first component only, then replaces each other component with zero
+ * when that component is out of bounds.  This returns the same values as
+ * checking every component on its own.
+ *
+ * The load may read bytes past the end of the bound range when the vector
+ * straddles it, so the caller must guarantee that a naturally aligned
+ * vector of vec_size bytes whose first byte is in bounds is entirely
+ * readable.  This holds when the buffer base is aligned to at least
+ * vec_size: the vector then lies in the same page as its first byte.
+ */
+static nir_def *
+build_component_bounded_vector_load(nir_builder *b, nir_intrinsic_instr *intrin,
+                                    nir_io_offset addr,
+                                    nir_address_format addr_format,
+                                    nir_variable_mode modes,
+                                    uint32_t align_mul, uint32_t align_offset,
+                                    unsigned scalar_size)
+{
+   assert(addr_format == nir_address_format_64bit_bounded_global);
+   assert(addr.shift == 0);
+
+   const unsigned num_components = intrin->num_components;
+   const unsigned vec_size = num_components * scalar_size;
+   nir_def *size = nir_channel(b, addr.def, 2);
+   nir_def *offset = nir_channel(b, addr.def, 3);
+
+   /* The bounded load checks offset + vec_size <= size.  Widening size by
+    * vec_size - scalar_size turns that into a check of the first component.
+    */
+   nir_def *first_size =
+      nir_uadd_sat(b, size, nir_imm_int(b, vec_size - scalar_size));
+   addr.def = nir_vector_insert_imm(b, addr.def, first_size, 2);
+
+   nir_def *v = build_explicit_io_load(b, intrin, addr, addr_format, modes,
+                                       align_mul, align_offset,
+                                       num_components, 0, vec_size);
+
+   nir_def *zero = nir_imm_zero(b, 1, v->bit_size);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS] = { nir_channel(b, v, 0), };
+   for (unsigned i = 1; i < num_components; i++) {
+      nir_def *last = nir_iadd_imm(b, offset, (i + 1) * scalar_size - 1);
+      comps[i] = nir_bcsel(b, nir_ult(b, last, size), nir_channel(b, v, i),
+                           zero);
+   }
+
+   return nir_vec(b, comps, num_components);
+}
+
 static void
 lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
                        nir_def *base_addr, nir_address_format addr_format,
-                       unsigned max_vector_bytes)
+                       unsigned max_vector_bytes, bool component_bounds)
 {
    b->cursor = nir_after_instr(&intrin->instr);
 
@@ -1502,6 +1551,13 @@ lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
                                               1, comp_offset, scalar_size);
          }
          value = nir_vec(b, comps, intrin->num_components);
+      } else if (bounded && component_bounds) {
+         nir_io_offset addr = build_addr(b, intrin, base_addr, addr_format, 0,
+                                         align_mul, align_offset);
+         value = build_component_bounded_vector_load(b, intrin, addr,
+                                                     addr_format, deref->modes,
+                                                     align_mul, align_offset,
+                                                     scalar_size);
       } else {
          nir_io_offset addr = build_addr(b, intrin, base_addr, addr_format, 0,
                                          align_mul, align_offset);
@@ -1517,7 +1573,8 @@ lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_store_deref: {
       nir_def *value = intrin->src[1].ssa;
       nir_component_mask_t write_mask = nir_intrinsic_write_mask(intrin);
-      const bool vector_store = vector_bounds && value->bit_size != 1 &&
+      const bool vector_store = vector_bounds && !component_bounds &&
+                                value->bit_size != 1 &&
                                 write_mask == BITFIELD_MASK(intrin->num_components);
       if (strided || (bounded && !vector_store)) {
          for (unsigned i = 0; i < intrin->num_components; i++) {
@@ -1721,7 +1778,7 @@ void
 nir_lower_explicit_io_instr(nir_builder *b, nir_intrinsic_instr *intrin,
                            nir_def *addr, nir_address_format addr_format)
 {
-   lower_explicit_io_instr(b, intrin, addr, addr_format, 0);
+   lower_explicit_io_instr(b, intrin, addr, addr_format, 0, false);
 }
 
 static void
@@ -1796,7 +1853,7 @@ lower_explicit_io_mode_check(nir_builder *b, nir_intrinsic_instr *intrin,
 static bool
 nir_lower_explicit_io_impl(nir_function_impl *impl, nir_variable_mode modes,
                            nir_address_format addr_format,
-                           unsigned max_vector_bytes)
+                           unsigned max_vector_bytes, bool component_bounds)
 {
    bool progress = false;
 
@@ -1832,7 +1889,8 @@ nir_lower_explicit_io_impl(nir_function_impl *impl, nir_variable_mode modes,
                nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
                if (nir_deref_mode_is_in_set(deref, modes)) {
                   lower_explicit_io_instr(&b, intrin, intrin->src[0].ssa,
-                                          addr_format, max_vector_bytes);
+                                          addr_format, max_vector_bytes,
+                                          component_bounds);
                   progress = true;
                }
                break;
@@ -1936,21 +1994,26 @@ nir_lower_explicit_io_impl(nir_function_impl *impl, nir_variable_mode modes,
  * modes or none.
  *
  * When max_vector_bytes is nonzero, aligned buffer vectors up to that
- * width may share a bounds check. The caller must allow whole-vector
- * bounds behavior and provide a buffer base alignment of at least
- * max_vector_bytes.
+ * width may share a bounds check. The caller must provide a buffer base
+ * alignment of at least max_vector_bytes. Without component_bounds, the
+ * caller must also allow whole-vector bounds behavior. With
+ * component_bounds, only loads are vectorized and each component of the
+ * result is still checked on its own, which keeps per-component bounds
+ * behavior.
  */
 bool
 nir_lower_explicit_io_with_vector_bounds(nir_shader *shader,
                                         nir_variable_mode modes,
                                         nir_address_format addr_format,
-                                        unsigned max_vector_bytes)
+                                        unsigned max_vector_bytes,
+                                        bool component_bounds)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
       progress |= nir_lower_explicit_io_impl(impl, modes, addr_format,
-                                              max_vector_bytes);
+                                              max_vector_bytes,
+                                              component_bounds);
    }
 
    return progress;
@@ -1961,7 +2024,7 @@ nir_lower_explicit_io(nir_shader *shader, nir_variable_mode modes,
                      nir_address_format addr_format)
 {
    return nir_lower_explicit_io_with_vector_bounds(shader, modes,
-                                                   addr_format, 0);
+                                                   addr_format, 0, false);
 }
 
 static bool
