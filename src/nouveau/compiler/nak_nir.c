@@ -165,6 +165,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
       (nir->options->lower_flrp32 ? 32 : 0) |
       (nir->options->lower_flrp64 ? 64 : 0);
 
+   bool idiv_ready = false;
    do {
       progress = false;
 
@@ -210,7 +211,13 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_peephole_select,
                               &peephole_select_options);
       LOOP_OPT(nir, nir_opt_intrinsics);
-      LOOP_OPT(nir, nir_opt_idiv_const, 32);
+      /* Lower division by constants only after everything else has
+       * converged once: the loop bounds are then constant, so loop
+       * analysis can prove induction variables non-negative and
+       * nir_opt_idiv_const can use the cheaper unsigned sequences.
+       */
+      if (idiv_ready)
+         LOOP_OPT(nir, nir_opt_idiv_const, 32);
       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_algebraic);
       LOOP_OPT(nir, nir_lower_constant_convert_alu_types);
       LOOP_OPT(nir, nir_opt_constant_folding);
@@ -239,6 +246,11 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
       LOOP_OPT(nir, nir_opt_remove_phis);
       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_gcm, false);
       LOOP_OPT(nir, nir_opt_undef);
+
+      if (!progress && !idiv_ready) {
+         idiv_ready = true;
+         progress = true;
+      }
    } while (progress);
    OPT(nir, nir_lower_undef_to_zero, NULL);
 

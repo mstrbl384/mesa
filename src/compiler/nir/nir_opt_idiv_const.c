@@ -151,10 +151,66 @@ build_imod(nir_builder *b, nir_def *n, int64_t d)
    }
 }
 
+struct idiv_const_state {
+   unsigned min_bit_size;
+};
+
+/* A basic loop induction variable (header phi, constant init >= 0, iadd by a
+ * constant step > 0) in a loop with a known maximum trip count T takes the
+ * values init + k * step for k <= T (+1 for the incremented value).  If those
+ * all fit below the signed maximum, the value is never negative.
+ */
+static bool
+is_nonneg_loop_iv(nir_def *def)
+{
+   if (!nir_def_is_phi(def) && !nir_def_is_alu(def))
+      return false;
+
+   nir_block *block = nir_def_block(def);
+   nir_cf_node *node = block->cf_node.parent;
+   while (node && node->type != nir_cf_node_loop)
+      node = node->parent;
+   if (!node)
+      return false;
+
+   nir_loop *loop = nir_cf_node_as_loop(node);
+   if (!loop->info || !loop->info->induction_vars ||
+       loop->info->max_trip_count == 0)
+      return false;
+
+   struct hash_entry *entry =
+      _mesa_hash_table_search(loop->info->induction_vars, def);
+   if (!entry)
+      return false;
+
+   nir_loop_induction_variable *iv = entry->data;
+   if (!iv->init_src || !iv->update_src || !iv->def ||
+       !nir_def_is_alu(iv->def) ||
+       nir_def_as_alu(iv->def)->op != nir_op_iadd)
+      return false;
+
+   if (!nir_src_is_const(*iv->init_src) ||
+       !nir_src_is_const(iv->update_src->src) ||
+       iv->update_src->src.ssa->num_components != 1)
+      return false;
+
+   const unsigned bit_size = def->bit_size;
+   const int64_t init = nir_src_as_int(*iv->init_src);
+   const int64_t step = nir_src_as_int(iv->update_src->src);
+   const int64_t max = u_intN_max(bit_size);
+   const int64_t trips = (int64_t)loop->info->max_trip_count + 1;
+
+   if (init < 0 || step <= 0 || bit_size > 32)
+      return false;
+
+   return init + trips * step <= max;
+}
+
 static bool
 nir_opt_idiv_const_instr(nir_builder *b, nir_alu_instr *alu, void *user_data)
 {
-   unsigned *min_bit_size = user_data;
+   struct idiv_const_state *state = user_data;
+   unsigned *min_bit_size = &state->min_bit_size;
 
    if (alu->op != nir_op_udiv &&
        alu->op != nir_op_idiv &&
@@ -193,6 +249,7 @@ nir_opt_idiv_const_instr(nir_builder *b, nir_alu_instr *alu, void *user_data)
             d &= (1ull << bit_size) - 1;
       }
 
+
       switch (alu->op) {
       case nir_op_udiv:
          q[comp] = build_udiv(b, n, d);
@@ -220,10 +277,99 @@ nir_opt_idiv_const_instr(nir_builder *b, nir_alu_instr *alu, void *user_data)
    return true;
 }
 
+static bool
+impl_has_signed_div_by_const(nir_function_impl *impl, unsigned min_bit_size)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if ((alu->op == nir_op_idiv || alu->op == nir_op_imod ||
+              alu->op == nir_op_irem) &&
+             alu->def.bit_size >= min_bit_size &&
+             nir_src_is_const(alu->src[1].src))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 nir_opt_idiv_const(nir_shader *shader, unsigned min_bit_size)
 {
-   return nir_shader_alu_pass(shader, nir_opt_idiv_const_instr,
-                              nir_metadata_control_flow,
-                              &min_bit_size);
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      struct idiv_const_state state = {
+         .min_bit_size = min_bit_size,
+      };
+
+      bool impl_progress = false;
+      if (impl_has_signed_div_by_const(impl, min_bit_size)) {
+         /* Keep whatever parameters the last loop analysis used. */
+         nir_metadata_require(impl, nir_metadata_loop_analysis,
+                              impl->loop_analysis_indirect_mask,
+                              (int)impl->loop_analysis_force_unroll_sampler_indirect);
+
+         /* With n >= 0 and d > 0 the signed ops equal the unsigned ones,
+          * which need no sign fix-ups. Convert first, until nothing
+          * changes: a umod result has a known bound, which can make the
+          * numerator of a later division provably non-negative.
+          */
+         bool changed;
+         do {
+            changed = false;
+            struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->op != nir_op_idiv && alu->op != nir_op_imod &&
+                      alu->op != nir_op_irem)
+                     continue;
+                  if (alu->def.num_components != 1 ||
+                      alu->def.bit_size < min_bit_size ||
+                      alu->def.bit_size > 32 ||
+                      !nir_src_is_const(alu->src[1].src))
+                     continue;
+                  int64_t d = nir_src_comp_as_int(alu->src[1].src,
+                                                  alu->src[1].swizzle[0]);
+                  if (d <= 0)
+                     continue;
+                  nir_scalar n = nir_get_scalar(alu->src[0].src.ssa,
+                                                alu->src[0].swizzle[0]);
+                  bool nonneg = false;
+                  if (n.comp == 0 && n.def->num_components == 1 &&
+                      is_nonneg_loop_iv(n.def))
+                     nonneg = true;
+                  else if (nir_unsigned_upper_bound(shader, range_ht, n) <=
+                           (uint32_t)u_intN_max(n.def->bit_size))
+                     nonneg = true;
+                  if (!nonneg)
+                     continue;
+                  alu->op = alu->op == nir_op_idiv ? nir_op_udiv
+                                                   : nir_op_umod;
+                  changed = true;
+                  impl_progress = true;
+               }
+            }
+            _mesa_hash_table_destroy(range_ht, NULL);
+         } while (changed);
+      }
+
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block_safe(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu)
+               impl_progress |= nir_opt_idiv_const_instr(
+                  &b, nir_instr_as_alu(instr), &state);
+         }
+      }
+      progress |= nir_progress(impl_progress, impl,
+                               nir_metadata_control_flow);
+   }
+
+   return progress;
 }
