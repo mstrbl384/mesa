@@ -169,7 +169,6 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
                              const struct pipe_resource *template)
 {
    struct tegra_screen *screen = to_tegra_screen(pscreen);
-   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
    struct tegra_resource *resource;
    int err;
 
@@ -187,13 +186,20 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
     * specifying a modifier but still query the modifier associated with the
     * resource (e.g. using gbm_bo_get_modifier()) before handing it to the
     * framebuffer creation API (such as the DRM_IOCTL_MODE_ADDFB2 IOCTL).
+    *
+    * Other resources are left to the GPU driver to lay out. Passing it an
+    * implicit modifier would still make it pick an explicit layout, which
+    * is not valid for mipmapped textures.
     */
-   if (template->bind & PIPE_BIND_SCANOUT)
-      modifier = DRM_FORMAT_MOD_LINEAR;
+   if (template->bind & PIPE_BIND_SCANOUT) {
+      uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
 
-   resource->gpu = screen->gpu->resource_create_with_modifiers(screen->gpu,
-                                                               template,
-                                                               &modifier, 1);
+      resource->gpu =
+         screen->gpu->resource_create_with_modifiers(screen->gpu, template,
+                                                     &modifier, 1);
+   } else {
+      resource->gpu = screen->gpu->resource_create(screen->gpu, template);
+   }
    if (!resource->gpu)
       goto free;
 
