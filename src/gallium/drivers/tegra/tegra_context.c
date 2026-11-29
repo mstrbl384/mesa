@@ -163,7 +163,8 @@ tegra_get_query_result_resource(struct pipe_context *pcontext,
    struct tegra_context *context = to_tegra_context(pcontext);
 
    context->gpu->get_query_result_resource(context->gpu, query, flags,
-                                           result_type, index, resource,
+                                           result_type, index,
+                                           tegra_resource_unwrap(resource),
                                            offset);
 }
 
@@ -613,6 +614,17 @@ tegra_set_shader_buffers(struct pipe_context *pcontext, mesa_shader_stage shader
                          unsigned writable_bitmask)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_shader_buffer buf[PIPE_MAX_SHADER_BUFFERS];
+   unsigned i;
+
+   if (count && buffers) {
+      memcpy(buf, buffers, count * sizeof(*buffers));
+
+      for (i = 0; i < count; i++)
+         buf[i].buffer = tegra_resource_unwrap(buf[i].buffer);
+
+      buffers = buf;
+   }
 
    context->gpu->set_shader_buffers(context->gpu, shader, start, count,
                                     buffers, writable_bitmask);
@@ -625,6 +637,17 @@ tegra_set_shader_images(struct pipe_context *pcontext, mesa_shader_stage shader,
                         const struct pipe_image_view *images)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_image_view views[PIPE_MAX_SHADER_IMAGES];
+   unsigned i;
+
+   if (count && images) {
+      memcpy(views, images, count * sizeof(*images));
+
+      for (i = 0; i < count; i++)
+         views[i].resource = tegra_resource_unwrap(views[i].resource);
+
+      images = views;
+   }
 
    context->gpu->set_shader_images(context->gpu, shader, start, count,
                                    unbind_num_trailing_slots, images);
@@ -1040,22 +1063,35 @@ tegra_set_global_binding(struct pipe_context *pcontext, unsigned int first,
                          uint32_t **handles)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_resource **gpu = NULL;
+   unsigned int i;
 
-   /* XXX unwrap resources */
+   if (count && resources) {
+      gpu = malloc(count * sizeof(*gpu));
+      if (!gpu)
+         return;
 
-   context->gpu->set_global_binding(context->gpu, first, count, resources,
+      for (i = 0; i < count; i++)
+         gpu[i] = tegra_resource_unwrap(resources[i]);
+   }
+
+   context->gpu->set_global_binding(context->gpu, first, count, gpu,
                                     handles);
+
+   free(gpu);
 }
 
 static void
 tegra_launch_grid(struct pipe_context *pcontext,
-                  const struct pipe_grid_info *info)
+                  const struct pipe_grid_info *pinfo)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_grid_info info = *pinfo;
 
-   /* XXX unwrap info->indirect? */
+   info.indirect = tegra_resource_unwrap(pinfo->indirect);
+   info.indirect_draw_count = tegra_resource_unwrap(pinfo->indirect_draw_count);
 
-   context->gpu->launch_grid(context->gpu, info);
+   context->gpu->launch_grid(context->gpu, &info);
 }
 
 static void
@@ -1177,8 +1213,11 @@ static uint64_t tegra_create_image_handle(struct pipe_context *pcontext,
                                           const struct pipe_image_view *image)
 {
    struct tegra_context *context = to_tegra_context(pcontext);
+   struct pipe_image_view view = *image;
 
-   return context->gpu->create_image_handle(context->gpu, image);
+   view.resource = tegra_resource_unwrap(image->resource);
+
+   return context->gpu->create_image_handle(context->gpu, &view);
 }
 
 static void tegra_delete_image_handle(struct pipe_context *pcontext,
