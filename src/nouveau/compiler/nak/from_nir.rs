@@ -3679,7 +3679,10 @@ impl<'a> ShaderFromNir<'a> {
             nir_intrinsic_barrier => {
                 let modes = intrin.memory_modes();
                 let semantics = intrin.memory_semantics();
-                if (modes & nir_var_mem_global) != 0
+                // SSBO accesses have been lowered to global memory accesses
+                // by now but barriers still name them by their original mode.
+                let global_modes = nir_var_mem_global | nir_var_mem_ssbo;
+                if (modes & global_modes) != 0
                     && (semantics & NIR_MEMORY_RELEASE) != 0
                 {
                     // Pre-Volta doesn't have WBAll but it also seems that we
@@ -3727,7 +3730,7 @@ impl<'a> ShaderFromNir<'a> {
                     };
                     b.push_op(OpMemBar { scope: mem_scope });
                 }
-                if (modes & nir_var_mem_global) != 0
+                if (modes & global_modes) != 0
                     && (semantics & NIR_MEMORY_ACQUIRE) != 0
                 {
                     b.push_op(OpCCtl {
