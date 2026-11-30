@@ -2791,6 +2791,17 @@ Converter::visit(nir_alu_instr *insn)
       mkOp1(OP_SPLIT, dType, getSSA(), getSrc(&insn->src[0]))->setDef(1, newDefs[0]);
       break;
    }
+   /* 16-bit values live in the low half of a 32-bit register. */
+   case nir_op_unpack_32_2x16_split_x: {
+      LValues &newDefs = convert(&insn->def);
+      mkOp2(OP_AND, TYPE_U32, newDefs[0], getSrc(&insn->src[0]), mkImm(0xffff));
+      break;
+   }
+   case nir_op_unpack_32_2x16_split_y: {
+      LValues &newDefs = convert(&insn->def);
+      mkOp2(OP_SHR, TYPE_U32, newDefs[0], getSrc(&insn->src[0]), mkImm(16));
+      break;
+   }
    // special instructions
    case nir_op_fsign:
    case nir_op_isign: {
