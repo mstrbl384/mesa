@@ -1501,17 +1501,15 @@ impl SM50Op for OpXmad {
         use RegFile::GPR;
         b.copy_alu_src_if_not_reg(&mut self.srcs[0], GPR, SrcType::ALU);
         // srcs[1] ("b") may stay a 16-bit immediate: the hardware has a
-        // dedicated encoding for it (opcode 0x3600). But the immediate
-        // encoding has no hi/lo selection, so it's only safe when b_hi is
-        // false. imul_2x32_64's chain (unlike imul()'s 2-XMAD path for a
-        // known 16-bit constant) has no small-constant special case and
-        // does use b_hi: true with what can be an immediate srcs[1] --
-        // caught by the encoder's own assert during testing, not by
-        // inspection, so keep forcing GPR whenever b_hi is set.
-        // An immediate b only has 16 bits and no hi/lo selection, so fold
-        // the selection into the immediate itself.
+        // dedicated encoding for it (opcode 0x3600). The immediate has no
+        // hi/lo selection, so fold the selection into the immediate itself.
+        //
+        // MRG is the exception: it replaces the high half of the result
+        // with the low half of the whole b register, not of the selected
+        // half.  Folding b.hi into the immediate would merge b.hi instead
+        // of b.lo, so keep b in a register for MRG with b_hi.
         if let SrcRef::Imm32(imm) = self.srcs[1].src_ref {
-            if self.srcs[1].is_unmodified() {
+            if self.srcs[1].is_unmodified() && !(self.mrg && self.b_hi) {
                 let half = if self.b_hi { imm >> 16 } else { imm & 0xffff };
                 self.srcs[1].src_ref = SrcRef::Imm32(half);
                 self.b_hi = false;
