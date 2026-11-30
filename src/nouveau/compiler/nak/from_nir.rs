@@ -430,7 +430,18 @@ impl<'a> ShaderFromNir<'a> {
     fn push_crs(&mut self, target: &nir_block, sync_type: SyncType) {
         self.sync_blocks.insert(target.index);
         self.crs.push((target.index, sync_type));
-        let crs_depth = u32::try_from(self.crs.len()).unwrap();
+
+        // Before Volta, a conditional branch that diverges pushes its own
+        // DIV entry on the CRS stack, on top of the SSY entry of its if.
+        // Each nested divergent if can therefore hold two entries at once.
+        let crs_depth: u32 = self
+            .crs
+            .iter()
+            .map(|(_, t)| match t {
+                SyncType::Sync if self.sm.sm() < 70 => 2,
+                _ => 1,
+            })
+            .sum();
         self.info.max_crs_depth = max(self.info.max_crs_depth, crs_depth);
     }
 
