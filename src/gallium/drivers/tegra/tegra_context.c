@@ -467,6 +467,23 @@ tegra_set_min_samples(struct pipe_context *pcontext, unsigned int samples)
 }
 
 static void
+tegra_set_sample_locations(struct pipe_context *pcontext, size_t size,
+                           const uint8_t *locations)
+{
+   struct tegra_context *context = to_tegra_context(pcontext);
+
+   context->gpu->set_sample_locations(context->gpu, size, locations);
+}
+
+static void
+tegra_set_patch_vertices(struct pipe_context *pcontext, uint8_t patch_vertices)
+{
+   struct tegra_context *context = to_tegra_context(pcontext);
+
+   context->gpu->set_patch_vertices(context->gpu, patch_vertices);
+}
+
+static void
 tegra_set_clip_state(struct pipe_context *pcontext,
                      const struct pipe_clip_state *state)
 {
@@ -1103,6 +1120,23 @@ tegra_get_sample_position(struct pipe_context *pcontext, unsigned int count,
    context->gpu->get_sample_position(context->gpu, count, index, value);
 }
 
+static void
+tegra_get_compute_state_info(struct pipe_context *pcontext, void *so,
+                             struct pipe_compute_state_object_info *info)
+{
+   struct tegra_context *context = to_tegra_context(pcontext);
+
+   context->gpu->get_compute_state_info(context->gpu, so, info);
+}
+
+static void
+tegra_evaluate_depth_buffer(struct pipe_context *pcontext)
+{
+   struct tegra_context *context = to_tegra_context(pcontext);
+
+   context->gpu->evaluate_depth_buffer(context->gpu);
+}
+
 static uint64_t
 tegra_get_timestamp(struct pipe_context *pcontext)
 {
@@ -1339,6 +1373,8 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.set_stencil_ref = tegra_set_stencil_ref;
    context->base.set_sample_mask = tegra_set_sample_mask;
    context->base.set_min_samples = tegra_set_min_samples;
+   context->base.set_sample_locations = tegra_set_sample_locations;
+   context->base.set_patch_vertices = tegra_set_patch_vertices;
    context->base.set_clip_state = tegra_set_clip_state;
 
    context->base.set_constant_buffer = tegra_set_constant_buffer;
@@ -1397,9 +1433,11 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.set_global_binding = tegra_set_global_binding;
    context->base.launch_grid = tegra_launch_grid;
    context->base.get_sample_position = tegra_get_sample_position;
+   context->base.get_compute_state_info = tegra_get_compute_state_info;
    context->base.get_timestamp = tegra_get_timestamp;
 
    context->base.flush_resource = tegra_flush_resource;
+   context->base.evaluate_depth_buffer = tegra_evaluate_depth_buffer;
    context->base.invalidate_resource = tegra_invalidate_resource;
 
    context->base.get_device_reset_status = tegra_get_device_reset_status;
@@ -1428,6 +1466,10 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    TEGRA_DROP_IF_MISSING(create_batch_query);
    TEGRA_DROP_IF_MISSING(create_fence_fd);
    TEGRA_DROP_IF_MISSING(fence_server_sync);
+   TEGRA_DROP_IF_MISSING(set_sample_locations);
+   TEGRA_DROP_IF_MISSING(set_patch_vertices);
+   TEGRA_DROP_IF_MISSING(get_compute_state_info);
+   TEGRA_DROP_IF_MISSING(evaluate_depth_buffer);
    TEGRA_DROP_IF_MISSING(get_timestamp);
    TEGRA_DROP_IF_MISSING(get_device_reset_status);
    TEGRA_DROP_IF_MISSING(set_device_reset_callback);
