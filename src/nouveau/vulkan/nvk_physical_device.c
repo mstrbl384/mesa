@@ -1681,6 +1681,14 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
       /* On Tegra, we only have sysmem so we claim it's DEVICE_LOCAL.  The
        * only difference in memory types is between cached and uncached (but
        * coherent) maps.
+       *
+       * The GPU does not snoop the CPU caches, so the cached type is not
+       * coherent and needs explicit flushes and invalidates.  List the
+       * coherent type first so that code picking the first HOST_VISIBLE
+       * type gets the same coherent behavior as on discrete GPUs.  On
+       * arm64, an invalidate from userspace is a clean and invalidate, so
+       * a missing flush on the cached type does not just lose the CPU
+       * writes: it overwrites what the GPU wrote.
        */
       assert(pdev->info.vram_size_B == 0);
       assert(pdev->mem_heap_count == 1);
@@ -1689,13 +1697,13 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
          .heapIndex = sysmem_heap_idx,
       };
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
          .heapIndex = sysmem_heap_idx,
       };
    } else {
