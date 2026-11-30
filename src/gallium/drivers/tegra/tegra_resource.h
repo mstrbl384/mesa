@@ -33,6 +33,13 @@ struct tegra_resource {
    struct pipe_resource *gpu;
    unsigned int refcount;
 
+   /*
+    * Pitch-linear copy of gpu that is scanned out, for scanout resources
+    * that the GPU renders to through a block-linear layout. NULL if gpu is
+    * itself the scanout buffer.
+    */
+   struct pipe_resource *scanout;
+
    uint64_t modifier;
    uint32_t stride;
    uint32_t handle;

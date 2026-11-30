@@ -131,6 +131,8 @@ tegra_screen_can_create_resource(struct pipe_screen *pscreen,
 static int tegra_screen_import_resource(struct tegra_screen *screen,
                                         struct tegra_resource *resource)
 {
+   struct pipe_resource *scanout =
+      resource->scanout ? resource->scanout : resource->gpu;
    struct winsys_handle handle;
    bool status;
    int fd, err;
@@ -139,7 +141,7 @@ static int tegra_screen_import_resource(struct tegra_screen *screen,
    handle.modifier = DRM_FORMAT_MOD_INVALID;
    handle.type = WINSYS_HANDLE_TYPE_FD;
 
-   status = screen->gpu->resource_get_handle(screen->gpu, NULL, resource->gpu,
+   status = screen->gpu->resource_get_handle(screen->gpu, NULL, scanout,
                                              &handle, 0);
    if (!status)
       return -EINVAL;
@@ -162,6 +164,17 @@ static int tegra_screen_import_resource(struct tegra_screen *screen,
    close(fd);
 
    return err;
+}
+
+static bool
+tegra_resource_needs_shadow(const struct pipe_resource *template)
+{
+   return (template->bind & PIPE_BIND_RENDER_TARGET) &&
+          template->target == PIPE_TEXTURE_2D &&
+          template->last_level == 0 &&
+          template->array_size == 1 &&
+          template->nr_samples <= 1 &&
+          !(template->bind & PIPE_BIND_LINEAR);
 }
 
 static struct pipe_resource *
@@ -194,9 +207,37 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
    if (template->bind & PIPE_BIND_SCANOUT) {
       uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
 
-      resource->gpu =
-         screen->gpu->resource_create_with_modifiers(screen->gpu, template,
-                                                     &modifier, 1);
+      if (tegra_resource_needs_shadow(template)) {
+         /*
+          * The GPU can't use a depth/stencil buffer together with a
+          * pitch-linear color buffer, so Nouveau silently drops the
+          * depth/stencil buffer when rendering to one. Render to a
+          * block-linear copy instead and copy it to the pitch-linear
+          * scanout buffer in flush_resource().
+          */
+         struct pipe_resource tmpl = *template;
+
+         tmpl.bind &= ~(PIPE_BIND_SCANOUT | PIPE_BIND_SHARED |
+                        PIPE_BIND_LINEAR);
+
+         resource->scanout =
+            screen->gpu->resource_create_with_modifiers(screen->gpu,
+                                                        template,
+                                                        &modifier, 1);
+         if (!resource->scanout)
+            goto free;
+
+         resource->gpu = screen->gpu->resource_create(screen->gpu, &tmpl);
+         if (!resource->gpu) {
+            pipe_resource_reference(&resource->scanout, NULL);
+            goto free;
+         }
+      } else {
+         resource->gpu =
+            screen->gpu->resource_create_with_modifiers(screen->gpu,
+                                                        template,
+                                                        &modifier, 1);
+      }
    } else {
       resource->gpu = screen->gpu->resource_create(screen->gpu, template);
    }
@@ -213,6 +254,7 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
    memcpy(&resource->base, resource->gpu, sizeof(*resource->gpu));
    pipe_reference_init(&resource->base.reference, 1);
    resource->base.screen = &screen->base;
+   resource->base.bind = template->bind;
 
    /* use private reference count for wrapped resources */
    resource->gpu->reference.count += 100000000;
@@ -222,6 +264,7 @@ tegra_screen_resource_create(struct pipe_screen *pscreen,
 
 destroy:
    screen->gpu->resource_destroy(screen->gpu, resource->gpu);
+   pipe_resource_reference(&resource->scanout, NULL);
 free:
    free(resource);
    return NULL;
@@ -311,9 +354,13 @@ tegra_screen_resource_get_handle(struct pipe_screen *pscreen,
       handle->handle = resource->handle;
       handle->stride = resource->stride;
    } else {
+      /* share the buffer that is scanned out, not the rendering copy */
+      struct pipe_resource *gpu =
+         resource->scanout ? resource->scanout : resource->gpu;
+
       ret = screen->gpu->resource_get_handle(screen->gpu,
                                              context ? context->gpu : NULL,
-                                             resource->gpu, handle, usage);
+                                             gpu, handle, usage);
    }
 
    return ret;
@@ -328,6 +375,7 @@ tegra_screen_resource_destroy(struct pipe_screen *pscreen,
    /* adjust private reference count */
    p_atomic_add(&resource->gpu->reference.count, -resource->refcount);
    pipe_resource_reference(&resource->gpu, NULL);
+   pipe_resource_reference(&resource->scanout, NULL);
    free(resource);
 }
 
@@ -457,9 +505,29 @@ tegra_screen_resource_create_with_modifiers(struct pipe_screen *pscreen,
    if (err < 0)
       goto destroy;
 
+   /*
+    * If Nouveau picked a pitch-linear layout, render to a block-linear copy
+    * so that depth/stencil buffers work, see tegra_screen_resource_create().
+    */
+   if (resource->modifier == DRM_FORMAT_MOD_LINEAR &&
+       tegra_resource_needs_shadow(template)) {
+      struct pipe_resource shadow = *template;
+      struct pipe_resource *gpu;
+
+      shadow.bind &= ~(PIPE_BIND_SCANOUT | PIPE_BIND_SHARED |
+                       PIPE_BIND_LINEAR);
+
+      gpu = screen->gpu->resource_create(screen->gpu, &shadow);
+      if (gpu) {
+         resource->scanout = resource->gpu;
+         resource->gpu = gpu;
+      }
+   }
+
    memcpy(&resource->base, resource->gpu, sizeof(*resource->gpu));
    pipe_reference_init(&resource->base.reference, 1);
    resource->base.screen = &screen->base;
+   resource->base.bind = tmpl.bind;
 
    return &resource->base;
 

@@ -24,6 +24,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 
+#include "util/box.h"
 #include "util/u_debug.h"
 #include "util/u_draw.h"
 #include "util/u_inlines.h"
@@ -1138,6 +1139,16 @@ tegra_flush_resource(struct pipe_context *pcontext,
 {
    struct tegra_resource *resource = to_tegra_resource(presource);
    struct tegra_context *context = to_tegra_context(pcontext);
+
+   if (resource->scanout) {
+      struct pipe_box box;
+
+      u_box_2d(0, 0, resource->gpu->width0, resource->gpu->height0, &box);
+      context->gpu->resource_copy_region(context->gpu, resource->scanout,
+                                         0, 0, 0, 0, resource->gpu, 0, &box);
+      context->gpu->flush_resource(context->gpu, resource->scanout);
+      return;
+   }
 
    context->gpu->flush_resource(context->gpu, resource->gpu);
 }
