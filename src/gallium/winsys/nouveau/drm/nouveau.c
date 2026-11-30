@@ -680,6 +680,15 @@ nouveau_bo_new(struct nouveau_device *dev, uint32_t flags, uint32_t align, uint6
    if (!nvbo)
       return -ENOMEM;
 
+   /* The GPU of a Tegra SoC does not snoop the CPU caches, and the drivers
+    * read back what the GPU wrote (query results, transform feedback, mapped
+    * buffers) without asking the kernel to invalidate the CPU caches first.
+    * Ask for memory that the CPU maps uncached, so that those reads see what
+    * the GPU wrote instead of stale cache lines.
+    */
+   if (dev->info.type == NV_DEVICE_TYPE_SOC && drm->version >= 0x01000202)
+      flags |= NOUVEAU_BO_COHERENT;
+
    struct nouveau_bo *bo = &nvbo->base;
    p_atomic_set(&nvbo->refcnt, 1);
    bo->device = dev;
