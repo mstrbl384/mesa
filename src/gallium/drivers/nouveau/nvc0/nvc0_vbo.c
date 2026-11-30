@@ -499,11 +499,17 @@ nvc0_vertex_arrays_validate(struct nvc0_context *nvc0)
          uint32_t *restrict data;
 
          if (unlikely(vertex->instance_elts != nvc0->state.instance_elts)) {
+            /* The macro writes the per-instance bit of arrays 0 to count - 1.
+             * An array can still be per-instance from before the last time
+             * the number of elements went down, so cover it as well.
+             */
+            const unsigned count = MAX2(n, util_last_bit(nvc0->state.instance_elts));
+
             nvc0->state.instance_elts = vertex->instance_elts;
-            assert(n); /* if (n == 0), both masks should be 0 */
+            assert(count); /* if (count == 0), both masks should be 0 */
             PUSH_SPACE(push, 3);
             BEGIN_NVC0(push, NVC0_3D(MACRO_VERTEX_ARRAY_PER_INSTANCE), 2);
-            PUSH_DATA (push, n);
+            PUSH_DATA (push, count);
             PUSH_DATA (push, vertex->instance_elts);
          }
 
