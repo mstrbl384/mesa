@@ -1416,6 +1416,33 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
    context->base.delete_image_handle = tegra_delete_image_handle;
    context->base.make_image_handle_resident = tegra_make_image_handle_resident;
 
+   /*
+    * Callers test the optional hooks for NULL before using them. Drop the
+    * ones that the GPU driver does not implement, instead of forwarding the
+    * calls to a NULL function pointer.
+    */
+#define TEGRA_DROP_IF_MISSING(hook) \
+   if (!context->gpu->hook)         \
+      context->base.hook = NULL
+
+   TEGRA_DROP_IF_MISSING(create_batch_query);
+   TEGRA_DROP_IF_MISSING(create_fence_fd);
+   TEGRA_DROP_IF_MISSING(fence_server_sync);
+   TEGRA_DROP_IF_MISSING(get_timestamp);
+   TEGRA_DROP_IF_MISSING(get_device_reset_status);
+   TEGRA_DROP_IF_MISSING(set_device_reset_callback);
+   TEGRA_DROP_IF_MISSING(dump_debug_state);
+   TEGRA_DROP_IF_MISSING(emit_string_marker);
+   TEGRA_DROP_IF_MISSING(generate_mipmap);
+   TEGRA_DROP_IF_MISSING(create_texture_handle);
+   TEGRA_DROP_IF_MISSING(delete_texture_handle);
+   TEGRA_DROP_IF_MISSING(make_texture_handle_resident);
+   TEGRA_DROP_IF_MISSING(create_image_handle);
+   TEGRA_DROP_IF_MISSING(delete_image_handle);
+   TEGRA_DROP_IF_MISSING(make_image_handle_resident);
+
+#undef TEGRA_DROP_IF_MISSING
+
    return &context->base;
 
 destroy:
