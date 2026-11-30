@@ -314,21 +314,46 @@ tegra_screen_resource_from_handle(struct pipe_screen *pscreen,
    return &resource->base;
 }
 
-/* XXX */
+/*
+ * Wraps a resource that the GPU screen has created, taking over its
+ * reference.
+ */
+static struct pipe_resource *
+tegra_screen_wrap_resource(struct tegra_screen *screen,
+                           struct pipe_resource *gpu)
+{
+   struct tegra_resource *resource;
+
+   if (!gpu)
+      return NULL;
+
+   resource = calloc(1, sizeof(*resource));
+   if (!resource) {
+      pipe_resource_reference(&gpu, NULL);
+      return NULL;
+   }
+
+   resource->gpu = gpu;
+
+   memcpy(&resource->base, gpu, sizeof(*gpu));
+   pipe_reference_init(&resource->base.reference, 1);
+   resource->base.screen = &screen->base;
+
+   return &resource->base;
+}
+
 static struct pipe_resource *
 tegra_screen_resource_from_user_memory(struct pipe_screen *pscreen,
                                        const struct pipe_resource *template,
                                        void *buffer)
 {
    struct tegra_screen *screen = to_tegra_screen(pscreen);
-   struct pipe_resource *resource;
+   struct pipe_resource *gpu;
 
-   resource = screen->gpu->resource_from_user_memory(screen->gpu, template,
-                                                     buffer);
-   if (resource)
-      resource->screen = pscreen;
+   gpu = screen->gpu->resource_from_user_memory(screen->gpu, template,
+                                                buffer);
 
-   return resource;
+   return tegra_screen_wrap_resource(screen, gpu);
 }
 
 static bool
@@ -585,6 +610,57 @@ tegra_screen_memobj_create_from_handle(struct pipe_screen *pscreen,
                                                  dedicated);
 }
 
+static struct pipe_resource *
+tegra_screen_resource_from_memobj(struct pipe_screen *pscreen,
+                                  const struct pipe_resource *template,
+                                  struct pipe_memory_object *memobj,
+                                  uint64_t offset)
+{
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+   struct pipe_resource *gpu;
+
+   gpu = screen->gpu->resource_from_memobj(screen->gpu, template, memobj,
+                                           offset);
+
+   return tegra_screen_wrap_resource(screen, gpu);
+}
+
+static void
+tegra_screen_memobj_destroy(struct pipe_screen *pscreen,
+                            struct pipe_memory_object *memobj)
+{
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+
+   screen->gpu->memobj_destroy(screen->gpu, memobj);
+}
+
+static void
+tegra_screen_get_driver_uuid(struct pipe_screen *pscreen, char *uuid)
+{
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+
+   screen->gpu->get_driver_uuid(screen->gpu, uuid);
+}
+
+static void
+tegra_screen_get_device_uuid(struct pipe_screen *pscreen, char *uuid)
+{
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+
+   screen->gpu->get_device_uuid(screen->gpu, uuid);
+}
+
+static void
+tegra_screen_get_sample_pixel_grid(struct pipe_screen *pscreen,
+                                   unsigned sample_count,
+                                   unsigned *width, unsigned *height)
+{
+   struct tegra_screen *screen = to_tegra_screen(pscreen);
+
+   screen->gpu->get_sample_pixel_grid(screen->gpu, sample_count, width,
+                                      height);
+}
+
 static int
 tegra_screen_get_fd(struct pipe_screen *pscreen)
 {
@@ -661,6 +737,26 @@ tegra_screen_create(int fd)
    screen->base.is_dmabuf_modifier_supported = tegra_screen_is_dmabuf_modifier_supported;
    screen->base.get_dmabuf_modifier_planes = tegra_screen_get_dmabuf_modifier_planes;
    screen->base.memobj_create_from_handle = tegra_screen_memobj_create_from_handle;
+   screen->base.resource_from_memobj = tegra_screen_resource_from_memobj;
+   screen->base.memobj_destroy = tegra_screen_memobj_destroy;
+
+   screen->base.get_driver_uuid = tegra_screen_get_driver_uuid;
+   screen->base.get_device_uuid = tegra_screen_get_device_uuid;
+   screen->base.get_sample_pixel_grid = tegra_screen_get_sample_pixel_grid;
+
+   /* leave the optional hooks unset when the GPU screen lacks them */
+#define TEGRA_DROP_IF_MISSING(hook) \
+   if (!screen->gpu->hook) \
+      screen->base.hook = NULL
+
+   TEGRA_DROP_IF_MISSING(memobj_create_from_handle);
+   TEGRA_DROP_IF_MISSING(resource_from_memobj);
+   TEGRA_DROP_IF_MISSING(memobj_destroy);
+   TEGRA_DROP_IF_MISSING(resource_from_user_memory);
+   TEGRA_DROP_IF_MISSING(get_driver_uuid);
+   TEGRA_DROP_IF_MISSING(get_device_uuid);
+   TEGRA_DROP_IF_MISSING(get_sample_pixel_grid);
+#undef TEGRA_DROP_IF_MISSING
 
    memcpy((void *)&screen->base.caps, &screen->gpu->caps, sizeof(screen->base.caps));
    memcpy((void *)screen->base.shader_caps, screen->gpu->shader_caps, sizeof(screen->base.shader_caps));
