@@ -883,6 +883,13 @@ Converter::setInterpolate(nv50_ir_varying *var,
    case INTERP_MODE_SMOOTH:
       break;
    }
+
+   /* The fragment position is in window space, so it is always interpolated
+    * linearly, whatever interpolation mode the variable was given.
+    */
+   if (semantic == TGSI_SEMANTIC_POSITION && !var->flat)
+      var->linear = 1;
+
    var->centroid = centroid;
 }
 
