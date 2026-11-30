@@ -3388,6 +3388,16 @@ Converter::run()
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
                type_size, nir_lower_io_use_interpolated_input_intrinsics);
 
+   /* The hardware does not clamp the point size that a shader writes, and
+    * GL wants it clamped to the range that the driver advertises.
+    */
+   if (info->target >= 0xc0 &&
+       (nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_TESS_EVAL ||
+        nir->info.stage == MESA_SHADER_GEOMETRY) &&
+       (nir->info.outputs_written & VARYING_BIT_PSIZ))
+      NIR_PASS(_, nir, nir_lower_point_size, 1.0f, 63.0f);
+
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_options);
 
    struct nir_lower_tex_options tex_options = {};
